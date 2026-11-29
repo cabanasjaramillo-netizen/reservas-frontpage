@@ -2495,6 +2495,7 @@ nav=function(){if(v31Flujo){v31Flujo=null;v31Estado.origen=null;v31Anterior.cjDi
 .cj-mes-bloqueado{opacity:.45;filter:grayscale(.3)}
 .cj-aviso-mes{padding:.75rem 0}
 #cj-contract-modal iframe.preview[title="PDF del borrador"]:not([hidden]){width:100%;display:block;box-sizing:border-box}
+.v31-exito a[data-exito="abrir"]{gap:.35em;min-height:1.375rem;margin-block:calc(var(--v31-e4) / -2)}
 </style>
 <script id="extras-post-aprobacion">
 const cjDocumentoReal = (() => {
@@ -2518,7 +2519,11 @@ const cjDocumentoReal = (() => {
     cjDownloadPdf(file);
   }
 
-  return { cjSharePdf, cjDownloadPdf };
+  function cjDriveIcon(link) {
+    link.insertAdjacentHTML("beforeend", '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 5H5v14h14v-8M13 11l7-7m-6 0h6v6"/></svg>');
+  }
+
+  return { cjSharePdf, cjDownloadPdf, cjDriveIcon };
 })();
 </script>
 <script id="adaptador-motor">
@@ -2540,11 +2545,12 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const originalMoveMonth = moveMonth;
   const originalToday = today;
   const originalNav = nav;
+  const partialCabins = { CAIMAN:"Caimán", MARIPOSA:"Mariposa" };
   const cabinNames = { CAI:"Caimán", MAR:"Mariposa", AMB:"Ambas", CIN:"Cine parcial" };
   let sessionToken;
   let drawGoogleButton;
   const TIEMPO_GOOGLE_MS = 10000;
-  const GOOGLE_SCRIPT = "https://accounts.google.com/gsi/client";
+  const GOOGLE_SCRIPT = "https:" + "//accounts.google.com/gsi/client";
   const GOOGLE_ERROR = "No se pudo conectar con Google. Revisa tu conexión e intenta de nuevo.";
   let submittingLock = false;
   let lockRequest;
@@ -2757,7 +2763,9 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const entries = new Map();
     for (const group of groups) {
       for (const entry of group.ocupaciones) {
-        entries.set(JSON.stringify([entry.reserva, entry.codigo, entry.entrada_min]), entry);
+        if (entry.codigo === "CIN" && !partialCabins[group.recurso]) continue;
+        entries.set(JSON.stringify([entry.reserva, entry.codigo, entry.entrada_min]),
+          entry.codigo === "CIN" ? { ...entry, cabana:group.recurso } : entry);
       }
     }
     res.length = 0;
@@ -2808,7 +2816,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
         date:doc.emitido_min == null ? demoSigned[doc.folio]?.date || "" : localTime(doc.emitido_min).slice(0, 10) };
     }
     return {
-      id, cabin:cabinNames[entry.codigo] || entry.codigo,
+      id, cabin:partialCabins[entry.cabana || data.cabana || record?.recursos?.find(code => partialCabins[code])] ||
+        cabinNames[entry.codigo] || entry.codigo,
       status:({ PLATAFORMA:"platform", BORRADOR:"draft", CANCELADO:"cancelled" })[entry.estado] || "booked",
       name:entry.titular, treatment:data.tratamiento, address:data.domicilioTitular,
       start:start.slice(0, 10), end:end.slice(0, 10), hourIn:start.slice(11, 16), hourOut:end.slice(11, 16),
@@ -2828,6 +2837,40 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       }))
     };
   }
+
+  function resourceFree(resource, date) {
+    const group = cacheMeses.get(date.slice(0, 7))?.find(item => item.recurso === resource);
+    const start = minutesAt(date, "00:00");
+    return !!group && !group.ocupaciones.some(entry => entry.estado !== "BORRADOR" &&
+      entry.entrada_min < start + 1440 && entry.salida_min > start);
+  }
+
+  function availableCinemaDays(row) {
+    const days = [];
+    for (let date = row.start; date < row.end; date = addDay(date, 1)) {
+      if (resourceFree("CINE", date)) days.push(date);
+    }
+    return days;
+  }
+
+  cjCinemaConflict = function() {
+    return cjDates().some(date => !resourceFree("CINE", date) ||
+      !Object.keys(partialCabins).some(code => resourceFree(code, date)));
+  };
+
+  let cinePickerDate;
+  const originalOpenPicker = cjOpenPickerFor;
+  cjOpenPickerFor = function(id) {
+    const input = document.getElementById(id);
+    cinePickerDate = input?.cjCinemaDays ? input : null;
+    return originalOpenPicker.apply(this, arguments);
+  };
+
+  const originalDocDisabled = docDisabled;
+  docDisabled = function(type, row) {
+    return originalDocDisabled.apply(this, arguments) ||
+      (type === "cine-adicional" && !availableCinemaDays(row).length);
+  };
 
   function loadNotices(reloadData = false) {
     if (!noticesRequest || reloadData) {
@@ -2921,6 +2964,27 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const panel = document.querySelector("#sideRoot .side-panel");
       const row = res.find(entry => entry.id === S.selectedRes);
       if (panel && row) {
+        const cine = panel.querySelector(`button[onclick^="cjDirectorOpen('CINE_ADICIONAL'"]`);
+        if (cine) {
+          cine.textContent = "Contrato de cine adicional";
+          const update = () => {
+            cine.disabled = docDisabled("cine-adicional", row);
+            cine.classList.toggle("doc-option", cine.disabled);
+          };
+          update();
+          const months = [];
+          for (let date = row.start; date < row.end; date = addDay(date.slice(0, 7) + "-01", 32).slice(0, 7) + "-01") {
+            const key = date.slice(0, 7);
+            if (!cacheMeses.has(key) || mesesVencidos.has(key)) {
+              const [year, month] = key.split("-").map(Number);
+              months.push(requestMonth(year, month - 1));
+            }
+          }
+          if (months.length) {
+            cine.disabled = true;
+            Promise.all(months).then(update);
+          }
+        }
         const services = demoServices[row.id] || [];
         panel.querySelectorAll(".service-entry:not([data-service-doc])").forEach((entry, index) => {
           const service = services[index];
@@ -3014,6 +3078,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return result;
   };
   nav = function(tab) {
+    if (tab !== S.tab) newDraftIssued = false;
     const result = originalNav.apply(this, arguments);
     if (tab === "calendar" && S.tab === "calendar") refreshMonth();
     return result;
@@ -3107,6 +3172,12 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const previewNodes = new WeakSet();
   const pendingRequests = new Map();
   let emisionEnCurso = false;
+  let newDraftIssued = false;
+  const originalPrefill = prefill;
+  prefill = function() {
+    newDraftIssued = false;
+    return originalPrefill.apply(this, arguments);
+  };
 
   function lodgingData() {
     const mariposa = S.cabin === "Mariposa";
@@ -3133,6 +3204,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 
   function cineData() {
     return {
+      cabana:Object.keys(partialCabins).find(code => partialCabins[code] === S.cabin),
       tratamiento:S.treatment, nombre:S.name.trim(), domicilioTitular:S.address.trim(),
       fechaServicio:S.docDate, horaInicio:S.docFrom, horaFin:S.docTo,
       horaAccesoInicio:V2.accessFrom, horaAccesoFin:V2.accessTo, personas:String(S.docPeople),
@@ -3235,6 +3307,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           if (!paper.isConnected) return;
           status.textContent = result.ok ? (director ? "Sin folio: la vista previa no genera un documento definitivo." : "") : message(result);
           if (!result.ok) return;
+          if (S.tab === "new" && !director) newDraftIssued = true;
           frame.src = result.url;
           frame.hidden = false;
           buttons.forEach((button, index) => { button.disabled = disabled[index]; });
@@ -3388,12 +3461,14 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     if (S.screen === "success" && S.type !== "platform" && issued) {
       S.step = 4;
       v31MontarExito(app, issued.folio, "nueva", issued);
+      app.insertAdjacentHTML("afterbegin", newKindSelector());
       return;
     }
     const result = originalNewReservation.apply(this, arguments);
     if (S.screen === "success" && S.type === "platform" && S.cjEmissionResult) {
       const title = app.querySelector(".card.status h3");
       if (title) title.textContent = S.cjEmissionResult.folio || S.cjEmissionResult.reserva;
+      app.insertAdjacentHTML("afterbegin", newKindSelector());
     }
     return result;
   };
@@ -3401,6 +3476,9 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   v31MontarExito = function(host, folio, origen, issued) {
     const successView = originalMontarExito.call(this, host, folio, origen);
     successView.querySelector('[data-exito="folio"]').textContent = issued?.folio || folio;
+    successView.querySelector('[data-exito="folio"]').insertAdjacentHTML("beforebegin",
+      '<div class="eyebrow">DOCUMENTO DEFINITIVO</div>');
+    cjDocumentoReal.cjDriveIcon(successView.querySelector('[data-exito="abrir"]'));
     successView.cjIssued = issued;
     if (issued?.pdf_id) {
       const url = new URL("//drive.google.com/file/d/" + encodeURIComponent(issued.pdf_id) + "/view", GOOGLE_SCRIPT).href;
@@ -3453,11 +3531,10 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   };
 
   function directorSuccess(result, flowRoot) {
-    const draft = flowRoot.querySelector(".cj-contract-draft, .cj-contract-form");
-    if (!draft) return;
-    const host = document.createElement("div");
-    draft.replaceWith(host);
-    v31MontarExito(host, result.folio, v31Estado.origen?.tipo === "ficha" ? "ficha" : "documento", result);
+    const panel = flowRoot.querySelector(":scope > .cj-contract-panel, :scope > .card");
+    if (!panel?.querySelector(".cj-contract-draft, .cj-contract-form")) return;
+    v31MontarExito(panel, result.folio, v31Estado.origen?.tipo === "ficha" ? "ficha" : "documento", result);
+    v31Animar(panel, 1);
   }
 
   cjDirectorEmit = function() {
@@ -3483,11 +3560,13 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   };
   cjDirectorClose = function() {
     const issued = directorRoot()?.querySelector('[data-exito="pantalla"]');
+    const origin = v31Estado.origen;
     const result = originalDirectorClose.apply(this, arguments);
-    if (issued && S.selectedRes && document.querySelector("#sideRoot .side-panel")) {
-      const id = S.selectedRes;
-      return Promise.resolve(loadReservation(id, true)).then(ok => {
-        if (ok && S.selectedRes === id && document.querySelector("#sideRoot .side-panel")) detail(true);
+    if (issued && origin?.tipo === "ficha" && document.querySelector("#sideRoot .side-panel")) {
+      S.selectedRes = origin.resId;
+      return Promise.resolve(detail(true)).then(() => {
+        const panel = document.querySelector("#sideRoot .side-panel");
+        if (panel && S.selectedRes === origin.resId) panel.scrollTop = origin.scroll;
       });
     }
     return result;
@@ -3664,6 +3743,33 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const current = form.querySelectorAll("fieldset .kv strong");
       [service.datos?.tratamiento, service.titular, service.domicilio || service.datos?.domicilioTitular]
         .forEach((value, i) => { if (current[i]) current[i].textContent = value || "—"; });
+    }
+    const date = form.elements.fechaServicio;
+    if (clave === "CINE_PARCIAL") {
+      const names = Object.entries(partialCabins);
+      date.closest(".field").insertAdjacentHTML("afterend", selectField("Cabaña", "cineCabana",
+        names, 'name="cabana" required').replace(/ onchange="[^"]*"/, ""));
+      const cabin = form.elements.cabana;
+      const host = form.closest("#cj-contract-modal, #cj-flow-page");
+      if (host.dataset.cineCabana) cabin.value = host.dataset.cineCabana;
+      cabin.addEventListener("change", () => { host.dataset.cineCabana = cabin.value; });
+      const update = () => updatePartialCabins(date, cabin, option => option.value);
+      date.addEventListener("input", update);
+      date.addEventListener("change", update);
+      update();
+    }
+    if (clave === "CINE_ADICIONAL") {
+      const row = res.find(item => item.id === reserva) || extraReservations.get(reserva);
+      if (row) {
+        const days = availableCinemaDays(row);
+        date.cjCinemaDays = days;
+        date.min = days[0] || "";
+        date.max = days.at(-1) || "";
+        if (!days.includes(date.value)) date.value = days[0] || "";
+        const validateDate = () => date.setCustomValidity(days.includes(date.value) ? "" : "Elige una fecha libre para el cine.");
+        date.addEventListener("input", validateDate);
+        validateDate();
+      }
     }
     if (clave !== "CANCELACION") return;
     const fields = form.elements;
@@ -3871,7 +3977,59 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     target.replaceChildren(list);
   }
 
+  function updatePartialCabins(date, cabin, resourceOf) {
+    const selected = date.value;
+    const update = () => {
+      if (!cabin.isConnected || selected !== date.value) return;
+      const free = resourceFree("CINE", selected);
+      for (const option of cabin.options) option.disabled = !free || !resourceFree(resourceOf(option), selected);
+      if (cabin.selectedOptions[0]?.disabled || !cabin.value) {
+        cabin.selectedIndex = [...cabin.options].findIndex(option => !option.disabled);
+      }
+      cabin.setCustomValidity(cabin.value ? "" : "No hay cabañas libres para el cine en esta fecha.");
+      if (cabin.id === "cabin" && cabin.value) S.cabin = cabin.value;
+    };
+    update();
+    if (selected && !cacheMeses.has(selected.slice(0, 7))) {
+      const [year, month] = selected.split("-").map(Number);
+      requestMonth(year, month - 1).then(update);
+    }
+  }
+
   function prepareDocumentScreens() {
+    const picker = cinePickerDate?.isConnected && document.getElementById("cj-picker-overlay");
+    const month = picker && picker.querySelector(".cj-picker-month strong")?.textContent;
+    if (month) {
+      const allowed = cinePickerDate.cjCinemaDays.filter(day => new Date(day + "T12:00:00")
+        .toLocaleDateString("es-MX", { month:"long", year:"numeric" }) === month);
+      for (const button of picker.querySelectorAll(".cj-picker-days button")) {
+        button.disabled = !allowed.some(day => Number(day.slice(-2)) === Number(button.textContent));
+      }
+    }
+    if (S.tab === "new" && (newDraftIssued || S.screen === "success")) {
+      for (const control of document.querySelectorAll(
+        `#app :is(.segment button, select[onchange^="S.type="]), #cj-floating :is(.segment button, select[onchange^="S.type="])`
+      )) {
+        control.disabled = true;
+        control.setAttribute("aria-disabled", "true");
+        if (control.matches("select")) control.style.opacity = ".42";
+      }
+    }
+    const date = app.querySelector("#docDate");
+    const cabin = S.type === "cine-parcial" && app.querySelector("#cabin");
+    if (date && cabin && !prepared.has(cabin)) {
+      prepared.add(cabin);
+      const update = () => updatePartialCabins(date, cabin,
+        option => Object.keys(partialCabins).find(code => partialCabins[code] === option.value));
+      date.addEventListener("input", update);
+      date.addEventListener("change", update);
+      update();
+    }
+    for (const node of document.querySelectorAll("#sideRoot h3, #docOverlayRoot h2, #docOverlayRoot [aria-label], #app button")) {
+      if (node.textContent === "Expediente documental") node.textContent = "Expediente de documentos";
+      if (node.textContent === "Ver expediente documental") node.textContent = "Ver expediente de documentos";
+      if (node.getAttribute("aria-label") === "Expediente documental") node.setAttribute("aria-label", "Expediente de documentos");
+    }
     for (const form of document.querySelectorAll(".cj-contract-form")) prepareDirectorForm(form);
     for (const node of document.querySelectorAll("[data-cj-document-preview]")) {
       if (!node.cjPayload) node.cjPayload = JSON.parse(node.textContent);
