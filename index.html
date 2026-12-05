@@ -2496,6 +2496,10 @@ nav=function(){if(v31Flujo){v31Flujo=null;v31Estado.origen=null;v31Anterior.cjDi
 .cj-aviso-mes{padding:.75rem 0}
 #cj-contract-modal iframe.preview[title="PDF del borrador"]:not([hidden]){width:100%;display:block;box-sizing:border-box}
 .v31-exito a[data-exito="abrir"]{gap:.35em;min-height:1.375rem;margin-block:calc(var(--v31-e4) / -2)}
+
+.cj-aviso-emision{position:fixed;z-index:3001;inset:auto 12px max(76px,env(safe-area-inset-bottom)) 12px}
+#cj-documento-final{align-items:stretch;z-index:2147483001}
+#cj-documento-final>.cj-contract-panel{width:100%;max-height:100dvh}
 </style>
 <script id="extras-post-aprobacion">
 const cjDocumentoReal = (() => {
@@ -2537,6 +2541,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 // La emisión devuelve pdf_id sin URL de Drive. Se usa la URL de archivo de ese ID.
 // v31ConfirmarDocumento delega en una emisión simulada. Se conserva su diálogo
 // y se monta el éxito v3.1 con el resultado real, sin ejecutar esa simulación.
+// El motor solo garantiza idempotencia para el definitivo. Si se pierde la
+// respuesta de la vista previa, un reintento puede dejar otro borrador en Drive.
 
 (() => {
   const loginView = document.getElementById("cj-v3-login");
@@ -2589,15 +2595,51 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   retryGoogle.hidden = true;
   loginError.after(retryGoogle);
 
-  async function call(accion, datos) {
+  const peticionesPendientes = new Set();
+  const pdfPendientes = new Map();
+  let reconexion;
+  let appEnPausa = document.hidden;
+  const avisoEmision = document.createElement("p");
+  avisoEmision.className = "cj-contract-status cj-aviso-emision";
+  avisoEmision.setAttribute("role", "status");
+
+  function call(accion, datos) {
+    return new Promise(resolve => {
+      let intento = 0;
+      let anterior;
+      const enviar = async () => {
+        const actual = ++intento;
+        anterior?.abort();
+        const controller = new AbortController();
+        anterior = controller;
+        const { signal } = controller;
+        const timeout = setTimeout(() => controller.abort(), 90000);
+        const result = await Promise.race([
+          enviarMotor(accion, datos, signal),
+          new Promise(done => signal.addEventListener("abort", () => done({ ok:false, code:"RED" }), { once:true }))
+        ]);
+        clearTimeout(timeout);
+        if (actual !== intento) return;
+        if (result.code === "RED" && actual === 1 && (appEnPausa || navigator.onLine === false)) return;
+        peticionesPendientes.delete(reintentar);
+        resolve(actual > 1 && !result.ok ? { ...result, reintentado:true } : result);
+      };
+      const reintentar = () => intento === 1 && enviar();
+      peticionesPendientes.add(reintentar);
+      enviar();
+    });
+  }
+
+  async function enviarMotor(accion, datos, signal) {
     if (typeof window.CJ_API !== "function" && !sessionToken) return { ok:false, code:"UNAUTHENTICATED" };
     try {
       const result = typeof window.CJ_API === "function" ? await window.CJ_API(accion, datos) :
         await fetch(CJ_CONFIG.API_URL, {
-          method:"POST",
+          method:"POST", signal,
           headers:{ "Content-Type":"text/plain;charset=utf-8" },
           body:JSON.stringify({ accion, datos, id_token:sessionToken })
         }).then(response => response.json());
+      if (signal.aborted) return { ok:false, code:"RED" };
       if (!result || typeof result.ok !== "boolean") return { ok:false, code:"RESPUESTA_INVALIDA" };
       if (result.code === "UNAUTHENTICATED" || result.code === "FORBIDDEN") {
         try { localStorage.removeItem("cj-sesion"); } catch {}
@@ -2630,6 +2672,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       SERVICIO_NO_VIGENTE:"Este documento ya no está vigente",
       FECHAS_OCUPADAS:"Esas fechas ya están apartadas",
       ANTICIPO_REQUERIDO:"Registra el anticipo recibido",
+      PERSONAS_ORIGINALES_REQUERIDAS:"Falta el número de personas del contrato original.",
       SIN_CAMBIOS:"No hay cambios: el titular nuevo es igual al actual.",
       NO_ES_PDF:"Elige un documento en formato PDF.",
       YA_FIRMADO:"El documento ya tiene un firmado. Vuelve a abrir el expediente.",
@@ -2702,7 +2745,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   }
 
   function hayPantallaAbierta() {
-    return !!document.querySelector("#cj-contract-modal, #cj-flow-page, .v31-en-flujo, #sideRoot .side-panel")
+    return !!document.querySelector("#cj-contract-modal, #cj-flow-page, #cj-documento-final, .v31-en-flujo, #sideRoot .side-panel")
       || !!document.getElementById("modalRoot")?.childElementCount;
   }
 
@@ -3058,6 +3101,38 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return originalDocReservation.apply(this, arguments);
   };
 
+  async function recargarFicha() {
+    const panel = document.querySelector("#sideRoot .side-panel");
+    const id = S.selectedRes;
+    if (panel && await loadReservation(id, true) && panel.isConnected && S.selectedRes === id) detail(true);
+  }
+
+  function volverAlaApp() {
+    appEnPausa = document.hidden;
+    if (appEnPausa || reconexion) return;
+    const reintentos = [...peticionesPendientes].map(retry => retry()).filter(Boolean);
+    for (const [node, retry] of pdfPendientes) {
+      pdfPendientes.delete(node);
+      if (node.isConnected) reintentos.push(retry());
+    }
+    const refresco = loginView.hidden && Promise.all([loadCalendar(S.year, S.month), recargarFicha()]);
+    if (reintentos.length) {
+      const anterior = avisoEmision.textContent;
+      avisoEmision.textContent = "Reconectando…";
+      document.body.append(avisoEmision);
+      reconexion = Promise.all(reintentos).finally(() => {
+        if (avisoEmision.textContent !== "Reconectando…") return;
+        if (emisionEnCurso) avisoEmision.textContent = anterior;
+        else avisoEmision.remove();
+      });
+    }
+    reconexion = Promise.all([reconexion, refresco]).finally(() => { reconexion = null; });
+  }
+
+  document.addEventListener("visibilitychange", volverAlaApp);
+  window.addEventListener("pageshow", event => { if (event.persisted || loginView.hidden) volverAlaApp(); });
+  window.addEventListener("online", volverAlaApp);
+
   function refreshMonth() {
     const { year, month } = S;
     loadCalendar(year, month);
@@ -3165,14 +3240,17 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const originalNewReservation = newReservation;
   const originalMontarExito = v31MontarExito;
   const originalDirectorEmit = cjDirectorEmit;
-  const originalDirectorClose = cjDirectorClose;
   const pdfEmitidos = new Map();
-  const pendingSuccess = new Map();
   const pdfCache = new Map();
   const previewNodes = new WeakSet();
   const pendingRequests = new Map();
   let emisionEnCurso = false;
   let newDraftIssued = false;
+  const originalNextNew = nextNew;
+  nextNew = function() {
+    if (S.step < 3 && !document.querySelector("#modalRoot .modal-wrap")) return originalNextNew.apply(this, arguments);
+  };
+
   const originalPrefill = prefill;
   prefill = function() {
     newDraftIssued = false;
@@ -3240,14 +3318,6 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     }
   }
 
-  function previewPdf(payload) {
-    return cachedPdf(JSON.stringify(payload), async () => {
-      const result = await call("documento.vista_previa", payload);
-      if (!result.ok) return result;
-      return fetchPdf(result.pdf_id);
-    });
-  }
-
   directPreview = function() {
     return originalDirectPreview.apply(this, arguments).replace('id="v2print"', 'id="v2print" data-cj-stay-preview');
   };
@@ -3256,6 +3326,9 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const html = originalV2Preview.apply(this, arguments);
     if (!/^v2Emit(?:New|Cine|Doc)\(/.test(emit)) return html;
     return html.replace(/<span class="v2-note">.*?<\/span>/, "")
+      .replace('<p class="sub">Generando vista previa… </p>', '<p class="sub" hidden></p>')
+      .replace('<div class="v2-actions">', '<div class="v2-actions"><button type="button" class="btn secondary" data-cj-preview>Ver vista previa</button>')
+      .replace(/(<button class="btn secondary")(?= [^>]*v2(?:Share|Download)\(\))/g, '$1 hidden')
       .replace(/(<div class="v2-paper" id="v2print">)[\s\S]*?(<\/div><div class="hint">)/, "$1$2");
   };
 
@@ -3272,7 +3345,6 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 
   function schedulePreviews() {
     prepareDocumentScreens();
-    restoreEmission();
     const liveRoots = new Set([app, document.getElementById("cj-floating"), directorRoot()]);
     for (const region of [...liveRoots].filter(Boolean)) {
       for (const total of region.querySelectorAll(".card > .sub")) {
@@ -3283,35 +3355,66 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
         const payload = previewPayload(paper);
         if (!payload) continue;
         previewNodes.add(paper);
-        const previewCard = paper.closest(".card, .cj-contract-panel");
-        const buttons = [...previewCard.querySelectorAll('[onclick^="v2EmitNew()"], [onclick^="v2EmitCine()"], [onclick^="v2EmitDoc("], [onclick^="confirmDoc("], [onclick^="cjDirectorEmit()"], [onclick^="v2Share()"], [onclick^="v2Download()"]')];
-        const disabled = buttons.map(button => button.getAttribute("onclick") === "cjDirectorEmit()" && ["CINE_ADICIONAL", "CINE_PARCIAL"].includes(payload.clave) && Number(payload.datos.anticipo) <= 0);
-        buttons.forEach(button => { button.disabled = true; });
-        const status = paper.matches("#v2print") ? paper.previousElementSibling :
-          paper.parentElement.querySelector(".cj-contract-muted");
+        const director = paper.matches(".cj-contract-pre");
+        const card = paper.closest(".card, .cj-contract-panel");
+        const buttons = [...card.querySelectorAll('[onclick^="v2Share()"], [onclick^="v2Download()"]')];
+        const status = director ? paper.parentElement.querySelector(".cj-contract-muted") : paper.previousElementSibling;
+        const draft = director ? paper.parentElement : paper;
+        let preview = card.querySelector("[data-cj-preview]");
+        if (director) {
+          const actions = card.querySelector(".cj-contract-actions");
+          actions.insertAdjacentHTML("afterbegin", '<button type="button" class="btn secondary" data-cj-preview>Ver vista previa</button>');
+          preview = actions.firstElementChild;
+          paper.hidden = true;
+        }
+        draft.hidden = true;
         status.setAttribute("role", "status");
-        status.textContent = "Generando vista previa…";
         const frame = document.createElement("iframe");
         frame.className = "preview";
         frame.title = "PDF del borrador";
-        const director = paper.matches(".cj-contract-pre");
-        if (director) {
-          paper.hidden = true;
-          if (paper.nextElementSibling?.matches("iframe")) paper.nextElementSibling.remove();
-          paper.after(frame);
-        } else {
-          paper.replaceChildren(frame);
-        }
+        if (director) paper.after(frame);
+        else paper.replaceChildren(frame);
         frame.hidden = true;
-        previewPdf(payload).then(result => {
+
+        const key = JSON.stringify(payload);
+        let fileId;
+        const request_id = crypto.randomUUID();
+        const cargar = async (automatico = false) => {
+          pdfPendientes.delete(paper);
+          if (S.tab === "new" && !director) {
+            newDraftIssued = true;
+            prepareDocumentScreens();
+          }
+          draft.hidden = false;
+          status.hidden = false;
+          preview.disabled = true;
+          status.textContent = automatico ? "Reconectando…" : "Generando vista previa…";
+          const result = await cachedPdf(key, async () => {
+            if (!fileId) {
+              const preview = await call("documento.vista_previa", { ...payload, request_id });
+              if (!preview.ok) return preview;
+              fileId = preview.pdf_id;
+            }
+            return fetchPdf(fileId);
+          });
           if (!paper.isConnected) return;
           status.textContent = result.ok ? (director ? "Sin folio: la vista previa no genera un documento definitivo." : "") : message(result);
-          if (!result.ok) return;
-          if (S.tab === "new" && !director) newDraftIssued = true;
+          preview.disabled = result.ok;
+          preview.textContent = result.ok ? "Ver vista previa" : "Reintentar";
+          if (!result.ok) {
+            if (result.code === "PERSONAS_ORIGINALES_REQUERIDAS") {
+              cjDirectorEdit();
+              pedirPersonasOriginales(payload, result);
+            } else if (!automatico && !result.reintentado && (fileId || result.code === "RED" || result.code === "RESPUESTA_INVALIDA")) {
+              pdfPendientes.set(paper, () => cargar(true));
+            }
+            return;
+          }
           frame.src = result.url;
           frame.hidden = false;
-          buttons.forEach((button, index) => { button.disabled = disabled[index]; });
-        });
+          buttons.forEach(button => { button.hidden = false; });
+        };
+        preview.onclick = () => cargar();
       }
     }
   }
@@ -3327,81 +3430,125 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   }).observe(document.body, { childList:true, subtree:true });
 
   const directorRoot = () => v31Host() || document.querySelector("#cj-contract-modal, #cj-flow-page");
-  const emissionScreen = payload => JSON.stringify([payload.clave, payload.reserva || "", payload.servicio || ""]);
-  const reservationScreen = () => JSON.stringify([S.type, S.cabin, S.start, S.end, S.platformId || ""]);
-  function showEmission(screen, pending, target) {
-    pendingSuccess.delete(screen);
-    pending.onSuccess(pending.result, target);
-    pendingRequests.delete(pending.key);
-    loadNotices(true);
-    return loadCalendar(S.year, S.month);
-  }
-
-  function restoreEmission() {
-    const flowRoot = directorRoot();
-    const form = flowRoot?.querySelector(".cj-contract-form");
-    const paper = flowRoot?.querySelector(".cj-contract-pre");
-    if (form || paper) {
-      const screen = emissionScreen(form ? formDocumentContext(form) : previewPayload(paper));
-      const pending = pendingSuccess.get(screen);
-      if (pending) showEmission(screen, pending, flowRoot);
-    }
-    if (S.tab === "new" && S.screen !== "success") {
-      const screen = reservationScreen();
-      const pending = pendingSuccess.get(screen);
-      if (pending) showEmission(screen, pending);
-    }
-  }
-
-  async function runEmission(action, payload, button, onSuccess, screen = reservationScreen(), flowRoot) {
+  async function runEmission(action, payload, button, flowRoot) {
     if (emisionEnCurso || button?.disabled) return;
     const key = JSON.stringify([action, payload]);
     if (!pendingRequests.has(key)) pendingRequests.set(key, crypto.randomUUID());
-    emisionEnCurso = true;
-    if (button) button.disabled = true;
-    try {
-      const result = await call(action, { ...payload, request_id:pendingRequests.get(key) });
-      if (!result.ok) {
-        if (flowRoot?.isConnected) {
-          const error = document.createElement("p");
-          error.className = "cj-contract-error";
-          error.setAttribute("role", "alert");
-          error.textContent = message(result);
-          flowRoot.querySelector(".cj-contract-draft .cj-contract-error")?.remove();
-          flowRoot.querySelector(".cj-contract-draft")?.append(error);
-        } else if (!button || button.isConnected) alert(message(result));
-        return;
-      }
-      const id = result.reserva || payload.reserva;
-      const row = res.find(entry => entry.id === id) || extraReservations.get(id);
-      const start = payload.datos?.fechaEntrada || payload.datos?.fechaServicio ||
-        (payload.entrada_min != null ? localTime(payload.entrada_min).slice(0, 10) : row?.start);
-      const end = payload.datos?.fechaSalida ||
-        (payload.salida_min != null ? localTime(payload.salida_min).slice(0, 10) : row?.end || start);
-      invalidateMonths(start, end);
-      if (payload.datos?.nuevo?.fechaEntrada || payload.datos?.nuevo?.fechaSalida || payload.datos?.nuevo?.fechaServicio) {
-        const next = payload.datos.nuevo;
-        invalidateMonths(next.fechaEntrada || next.fechaServicio || row?.start, next.fechaSalida || next.fechaServicio || row?.end);
-      }
-      if (id) {
-        detailLoads.delete(id);
-        recordsById.delete(id);
-        extraReservations.delete(id);
-      }
-      const pending = { result, onSuccess, key };
-      pendingSuccess.set(screen, pending);
-      if ((!button || button.isConnected) && (!flowRoot || flowRoot.isConnected)) await showEmission(screen, pending, flowRoot);
-      else restoreEmission();
-    } finally {
-      emisionEnCurso = false;
-      if (button) button.disabled = false;
+    const plataforma = action === "reserva.plataforma";
+    const tiposReserva = !plataforma && S.tab === "new" && !flowRoot ? newKindSelector() : "";
+    const nombre = ({
+      CONVENIO_MODIFICACION:"convenio de modificación", CONVENIO_CAMBIO_TITULAR:"convenio de cambio de titular",
+      CINE_CONVENIO_MODIFICACION:"convenio de modificación de cine", CINE_CONVENIO_CAMBIO_TITULAR:"convenio de cambio de titular de cine",
+      CINE_ADICIONAL:"contrato de cine adicional", CINE_PARCIAL:"contrato de cine parcial", CANCELACION:"cancelación"
+    })[payload.clave] || "contrato de hospedaje";
+    if (!plataforma) {
+      closeModal();
+      if (flowRoot) cjDirectorClose();
+      else nav("calendar");
     }
+    const enviar = async () => {
+      if (emisionEnCurso) return;
+      emisionEnCurso = true;
+      if (button) button.disabled = true;
+      if (!plataforma) {
+        avisoEmision.textContent = "Generando " + nombre + "…";
+        document.body.append(avisoEmision);
+      }
+      try {
+        const resultadoPendiente = await call(action, { ...payload, request_id:pendingRequests.get(key) });
+        if (!resultadoPendiente.ok) {
+          if (plataforma) return alert(message(resultadoPendiente));
+          if (resultadoPendiente.code === "PERSONAS_ORIGINALES_REQUERIDAS") {
+            pendingRequests.delete(key);
+            cjDirectorOpen(payload.clave, payload.reserva, payload.servicio);
+            pedirPersonasOriginales(payload, resultadoPendiente);
+            return;
+          }
+          const host = ventanaDocumento();
+          host.firstElementChild.innerHTML = '<button type="button" class="v31-cierre" aria-label="Cerrar">×</button><p class="cj-contract-error" role="alert"></p><button type="button" class="btn secondary">Reintentar</button>';
+          host.querySelector(".cj-contract-error").textContent = message(resultadoPendiente);
+          host.querySelector(".v31-cierre").onclick = cerrarDocumento;
+          host.querySelector(".btn").onclick = () => {
+            if (emisionEnCurso) return;
+            host.remove();
+            syncOverlayLock();
+            return enviar();
+          };
+          return;
+        }
+        if (payload.clave === "CONVENIO_MODIFICACION") personasOriginalesRequeridas.delete(payload.reserva);
+        const id = resultadoPendiente.reserva || payload.reserva;
+        const row = res.find(entry => entry.id === id) || extraReservations.get(id);
+        const start = payload.datos?.fechaEntrada || payload.datos?.fechaServicio ||
+          (payload.entrada_min != null ? localTime(payload.entrada_min).slice(0, 10) : row?.start);
+        const end = payload.datos?.fechaSalida ||
+          (payload.salida_min != null ? localTime(payload.salida_min).slice(0, 10) : row?.end || start);
+        invalidateMonths(start, end);
+        if (payload.datos?.nuevo?.fechaEntrada || payload.datos?.nuevo?.fechaSalida || payload.datos?.nuevo?.fechaServicio) {
+          const next = payload.datos.nuevo;
+          invalidateMonths(next.fechaEntrada || next.fechaServicio || row?.start, next.fechaSalida || next.fechaServicio || row?.end);
+        }
+        if (id) {
+          detailLoads.delete(id);
+          recordsById.delete(id);
+          extraReservations.delete(id);
+        }
+        loadNotices(true);
+        if (plataforma) {
+          S.platformId = resultadoPendiente.identificador || S.platformId;
+          reservationSuccess(resultadoPendiente);
+          loadCalendar(S.year, S.month);
+        } else {
+          const host = ventanaDocumento();
+          const origen = document.querySelector("#sideRoot .side-panel") ? "ficha" : "documento";
+          const view = v31MontarExito(host.firstElementChild, resultadoPendiente.folio, origen, resultadoPendiente);
+          if (tiposReserva) {
+            view.insertAdjacentHTML("afterbegin", tiposReserva);
+            for (const control of view.querySelectorAll(".segment button, select")) {
+              control.disabled = true;
+              control.setAttribute("aria-disabled", "true");
+            }
+          }
+          v31Animar(host.firstElementChild, 1);
+        }
+        pendingRequests.delete(key);
+      } finally {
+        emisionEnCurso = false;
+        avisoEmision.remove();
+        if (button) button.disabled = false;
+      }
+    };
+    return enviar();
   }
+
+  function ventanaDocumento() {
+    document.getElementById("cj-documento-final")?.remove();
+    const host = document.createElement("div");
+    host.id = "cj-documento-final";
+    host.className = "cj-contract-overlay modal-wrap";
+    host.innerHTML = '<section class="cj-contract-panel" role="dialog" aria-label="Documento"></section>';
+    host.firstElementChild.setAttribute("aria-modal", "true");
+    document.body.append(host);
+    syncOverlayLock();
+    return host;
+  }
+
+  function cerrarDocumento() {
+    document.getElementById("cj-documento-final")?.remove();
+    syncOverlayLock();
+    loadCalendar(S.year, S.month);
+    recargarFicha();
+  }
+
+  const originalSalir = v31Salir;
+  v31Salir = function(control) {
+    if (control.closest("#cj-documento-final")) return cerrarDocumento();
+    return originalSalir.apply(this, arguments);
+  };
 
   function reservationSuccess(result) {
     closeModal();
     S.cjEmissionResult = result;
-    S.v31Folio = result.folio;
     S.screen = "success";
     render();
   }
@@ -3420,7 +3567,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     button.onclick = () => {
       S.emissionPayload = { accion:"hospedaje.emitir",
         datos:{ ...lodgingData(), ...(S.canal ? { canal:S.canal } : {}) } };
-      runEmission(S.emissionPayload.accion, { datos:S.emissionPayload.datos }, button, reservationSuccess);
+      runEmission(S.emissionPayload.accion, { datos:S.emissionPayload.datos }, button);
     };
   };
 
@@ -3433,8 +3580,12 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 
   v2EmitCine = function() {
     if (!(Number(S.docPaid) > 0)) return alert(message({ code:"ANTICIPO_REQUERIDO" }));
-    const button = document.querySelector('[onclick^="v2EmitCine()"]');
-    return runEmission("documento.emitir", { clave:"CINE_PARCIAL", datos:cineData() }, button, reservationSuccess);
+    if (emisionEnCurso) return;
+    modal("Confirmar emisión", "Se emitirá el contrato definitivo y se apartará la fecha.", [
+      { text:"Cancelar", secondary:true, fn:"closeModal()" }, { text:"Emitir", fn:"" }
+    ]);
+    const button = document.querySelector("#modalRoot .buttons .btn:last-child");
+    button.onclick = () => runEmission("documento.emitir", { clave:"CINE_PARCIAL", datos:cineData() }, button);
   };
 
   addDemoCine = function() {
@@ -3457,13 +3608,6 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   };
 
   newReservation = function() {
-    const { cjEmissionResult: issued } = S;
-    if (S.screen === "success" && S.type !== "platform" && issued) {
-      S.step = 4;
-      v31MontarExito(app, issued.folio, "nueva", issued);
-      app.insertAdjacentHTML("afterbegin", newKindSelector());
-      return;
-    }
     const result = originalNewReservation.apply(this, arguments);
     if (S.screen === "success" && S.type === "platform" && S.cjEmissionResult) {
       const title = app.querySelector(".card.status h3");
@@ -3489,12 +3633,14 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return successView;
   };
 
-  v31CargarPdf = async function(control) {
+  v31CargarPdf = async function(control, automatico = false) {
     const successView = v31Raiz(control);
     const id = successView?.cjIssued?.pdf_id;
     if (!id) return;
+    pdfPendientes.delete(successView);
     v31Pantallas.add(successView);
     v31EstadoPdf(successView, "cargando");
+    if (automatico) successView.querySelector('[data-exito="vista"] p').textContent = "Reconectando…";
     if (!pdfEmitidos.has(id)) pdfEmitidos.set(id, fetchPdf(id).then(result => {
       if (!result.ok) pdfEmitidos.delete(id);
       return result;
@@ -3503,6 +3649,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     if (!successView.isConnected) return;
     if (!result.ok) {
       v31EstadoPdf(successView, "error");
+      if (!automatico && !result.reintentado) pdfPendientes.set(successView, () => v31CargarPdf(successView, true));
       return;
     }
     successView.cjPdf = result;
@@ -3530,14 +3677,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     if (file) cjDocumentoReal.cjDownloadPdf(file);
   };
 
-  function directorSuccess(result, flowRoot) {
-    const panel = flowRoot.querySelector(":scope > .cj-contract-panel, :scope > .card");
-    if (!panel?.querySelector(".cj-contract-draft, .cj-contract-form")) return;
-    v31MontarExito(panel, result.folio, v31Estado.origen?.tipo === "ficha" ? "ficha" : "documento", result);
-    v31Animar(panel, 1);
-  }
-
   cjDirectorEmit = function() {
+    if (emisionEnCurso) return;
     const result = originalDirectorEmit.apply(this, arguments);
     const text = document.querySelector("#modalRoot p");
     if (text?.textContent.includes("Esta maqueta solo simula")) text.textContent = "Se emitirá el documento definitivo.";
@@ -3550,7 +3691,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     if (!paper) return;
     const payload = previewPayload(paper);
     const button = flowRoot.querySelector('[onclick^="cjDirectorEmit()"]');
-    return runEmission("documento.emitir", payload, button, directorSuccess, emissionScreen(payload), flowRoot);
+    return runEmission("documento.emitir", payload, button, flowRoot);
   };
 
   cjDirectorPending = async function() {
@@ -3558,20 +3699,6 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     await nav("calendar");
     document.getElementById("cj-v3-signed")?.scrollIntoView({ behavior:"smooth" });
   };
-  cjDirectorClose = function() {
-    const issued = directorRoot()?.querySelector('[data-exito="pantalla"]');
-    const origin = v31Estado.origen;
-    const result = originalDirectorClose.apply(this, arguments);
-    if (issued && origin?.tipo === "ficha" && document.querySelector("#sideRoot .side-panel")) {
-      S.selectedRes = origin.resId;
-      return Promise.resolve(detail(true)).then(() => {
-        const panel = document.querySelector("#sideRoot .side-panel");
-        if (panel && S.selectedRes === origin.resId) panel.scrollTop = origin.scroll;
-      });
-    }
-    return result;
-  };
-
   const minutesAt = (date, time) => Date.parse(date + "T" + time + ":00Z") / 60000 + 360;
   function submitFlow() {
     if (emisionEnCurso) return;
@@ -3598,10 +3725,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       plataforma:S.platform.toUpperCase(), identificador:S.platformId.trim(), cabana:cabinCodes[S.cabin],
       entrada_min:minutesAt(S.start, S.hourIn), salida_min:minutesAt(S.end, S.hourOut),
       importe_bruto:S.platformGross, importe_neto:S.platformNet, nota:S.note || ""
-    }, button, result => {
-      S.platformId = result.identificador || S.platformId;
-      reservationSuccess(result);
-    });
+    }, button);
   }
 
   document.addEventListener("click", event => {
@@ -3727,11 +3851,48 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     }
   };
 
+  const personasOriginalesRequeridas = new Set();
+
+  function pedirPersonasOriginales(payload, result) {
+    personasOriginalesRequeridas.add(payload.reserva);
+    const form = directorRoot().querySelector("form");
+    prepareDirectorForm(form);
+    for (const input of form.querySelectorAll('[name^="nuevo."], [name^="cargo"], [name^="fechaPago"]')) {
+      const dato = input.name.split(".").reduce((data, name) => data?.[name], payload.datos);
+      if (dato != null) {
+        input.value = dato;
+        input.dispatchEvent(new Event("input", { bubbles:true }));
+      }
+    }
+    const input = form.elements.personasOriginales;
+    const error = form.querySelector("#cj-flow-error");
+    error.textContent = message(result);
+    error.hidden = false;
+    v31Bloquear(form, [input]);
+    input.scrollIntoView({ block:"nearest" });
+  }
+
   function prepareDirectorForm(form) {
     if (prepared.has(form)) return;
     prepared.add(form);
     const { clave, reserva, servicio } = formDocumentContext(form);
     const record = recordsById.get(reserva);
+    if (clave === "CONVENIO_MODIFICACION" && (personasOriginalesRequeridas.has(reserva) || record &&
+        !(String(record.datos?.personas || "").trim() || record.datos?.huespedesCaiman || record.datos?.huespedesMariposa))) {
+      const original = form.elements.namedItem("nuevo.personas").closest(".field").cloneNode(true);
+      const input = original.querySelector("input");
+      const host = form.closest("#cj-contract-modal, #cj-flow-page");
+      input.name = input.id = "personasOriginales";
+      input.pattern = "[1-9][0-9]?";
+      input.maxLength = 2;
+      input.value = host.dataset.personasOriginales || "";
+      input.required = true;
+      const label = original.querySelector("label");
+      label.htmlFor = input.id;
+      label.textContent = "Personas en el contrato original";
+      form.querySelector("fieldset").before(original);
+      input.addEventListener("input", () => { host.dataset.personasOriginales = input.value; });
+    }
     const service = record?.servicios?.find(item => item.folio === servicio);
     if (service && clave === "CINE_CONVENIO_MODIFICACION") {
       for (const [name, value] of Object.entries({
@@ -3747,7 +3908,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const date = form.elements.fechaServicio;
     if (clave === "CINE_PARCIAL") {
       const names = Object.entries(partialCabins);
-      date.closest(".field").insertAdjacentHTML("afterend", selectField("Cabaña", "cineCabana",
+      form.querySelector(".field").insertAdjacentHTML("beforebegin", selectField("Cabaña", "cineCabana",
         names, 'name="cabana" required').replace(/ onchange="[^"]*"/, ""));
       const cabin = form.elements.cabana;
       const host = form.closest("#cj-contract-modal, #cj-flow-page");
@@ -3852,18 +4013,12 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   confirmDoc = v2EmitDoc = function() {
     const payload = currentPreview();
     if (!payload) return;
-    const button = document.querySelector('[onclick^="v2EmitDoc("], [onclick^="confirmDoc("]');
-    const screen = emissionScreen(payload);
-    return runEmission("documento.emitir", payload, button, result => {
-      S.cjDocumentResult = result;
-      S.screen = "docsuccess";
-      docSuccess();
-    }, screen);
-  };
-
-  docSuccess = function() {
-    const result = S.cjDocumentResult;
-    if (result) v31MontarExito(app, result.folio, "documento", result);
+    if (emisionEnCurso) return;
+    modal("Confirmar emisión", "Se emitirá el documento definitivo.", [
+      { text:"Cancelar", secondary:true, fn:"closeModal()" }, { text:"Emitir", fn:"" }
+    ]);
+    const confirm = document.querySelector("#modalRoot .buttons .btn:last-child");
+    confirm.onclick = () => runEmission("documento.emitir", payload, confirm);
   };
 
   toggleUpload = function(id) {
@@ -4015,6 +4170,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
         if (control.matches("select")) control.style.opacity = ".42";
       }
     }
+    for (const node of pdfPendientes.keys()) if (!node.isConnected) pdfPendientes.delete(node);
     const date = app.querySelector("#docDate");
     const cabin = S.type === "cine-parcial" && app.querySelector("#cabin");
     if (date && cabin && !prepared.has(cabin)) {
