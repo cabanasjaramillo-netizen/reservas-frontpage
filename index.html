@@ -2500,6 +2500,15 @@ nav=function(){if(v31Flujo){v31Flujo=null;v31Estado.origen=null;v31Anterior.cjDi
 .cj-aviso-emision{position:fixed;z-index:3001;inset:auto 12px max(76px,env(safe-area-inset-bottom)) 12px}
 #cj-documento-final{align-items:stretch;z-index:2147483001}
 #cj-documento-final>.cj-contract-panel{width:100%;max-height:100dvh}
+
+.v31-progreso [aria-current="step"]{box-shadow:0 0 .5rem var(--v31-accion)}
+:is(.v2-actions,.cj-contract-actions):has(>[data-cj-preview]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px}
+:is(.v2-actions,.cj-contract-actions)>button{box-sizing:border-box;min-width:0;width:100%}
+:is(.v2-actions,.cj-contract-actions)>[data-cj-preview]{grid-column:1/-1;border:2px solid var(--v31-accion)}
+#app:has(>button.v31-cierre){position:relative}
+#app:has(>button.v31-cierre)>.heading{padding-inline-end:3.25rem}
+:is(.v2-actions,.cj-contract-actions):has(>[data-cj-preview])>button[hidden]{display:none}
+:is(.v2-actions,.cj-contract-actions)>.btn{min-width:0}
 </style>
 <script id="extras-post-aprobacion">
 const cjDocumentoReal = (() => {
@@ -2529,6 +2538,113 @@ const cjDocumentoReal = (() => {
 
   return { cjSharePdf, cjDownloadPdf, cjDriveIcon };
 })();
+
+const cjLatitudMonterrey = 25.6866;
+const cjLongitudMonterrey = -100.3161;
+const cjZonaMonterrey = -6;
+
+function cjDiaDelAnio(fecha) {
+  const inicio = Date.UTC(fecha.getUTCFullYear(), 0, 1);
+  const actual = Date.UTC(fecha.getUTCFullYear(), fecha.getUTCMonth(), fecha.getUTCDate());
+  return Math.floor((actual - inicio) / 86400000) + 1;
+}
+
+function cjHoraSolar(fechaLocal, esAmanecer) {
+  const rad = Math.PI / 180;
+  const grados = 180 / Math.PI;
+  const dia = cjDiaDelAnio(fechaLocal);
+  const longitudHora = cjLongitudMonterrey / 15;
+  const t = dia + ((esAmanecer ? 6 : 18) - longitudHora) / 24;
+  const m = 0.9856 * t - 3.289;
+  let l = m + 1.916 * Math.sin(m * rad) + 0.020 * Math.sin(2 * m * rad) + 282.634;
+  l = ((l % 360) + 360) % 360;
+  let ascensionRecta = Math.atan(0.91764 * Math.tan(l * rad)) * grados;
+  ascensionRecta = ((ascensionRecta % 360) + 360) % 360;
+  const cuadranteL = Math.floor(l / 90) * 90;
+  const cuadranteAr = Math.floor(ascensionRecta / 90) * 90;
+  ascensionRecta = (ascensionRecta + (cuadranteL - cuadranteAr)) / 15;
+  const senDeclinacion = 0.39782 * Math.sin(l * rad);
+  const cosDeclinacion = Math.cos(Math.asin(senDeclinacion));
+  const cosH = (Math.cos(90.833 * rad) - senDeclinacion * Math.sin(cjLatitudMonterrey * rad)) / (cosDeclinacion * Math.cos(cjLatitudMonterrey * rad));
+  const h = (esAmanecer ? 360 - Math.acos(cosH) * grados : Math.acos(cosH) * grados) / 15;
+  const tiempo = h + ascensionRecta - 0.06571 * t - 6.622;
+  let ut = tiempo - longitudHora;
+  ut = ((ut % 24) + 24) % 24;
+  let horaLocal = ut + cjZonaMonterrey;
+  return ((horaLocal % 24) + 24) % 24;
+}
+
+const cjSol = {
+  fase(fecha) {
+    const local = new Date(fecha.getTime() + cjZonaMonterrey * 3600000);
+    const hora = local.getUTCHours() + local.getUTCMinutes() / 60 + local.getUTCSeconds() / 3600 + local.getUTCMilliseconds() / 3600000;
+    const amanecer = cjHoraSolar(local, true);
+    const anochecer = cjHoraSolar(local, false);
+    return hora >= amanecer && hora < anochecer ? "dia" : "noche";
+  }
+};
+
+function cjActualizarBotonTema(esOscuro) {
+  const boton = document.getElementById("cj-theme-button");
+  if (!boton) return;
+  boton.textContent = esOscuro ? "☀" : "☾";
+  boton.setAttribute("aria-label", esOscuro ? "Activar modo claro" : "Activar modo oscuro");
+  boton.title = esOscuro ? "Modo claro" : "Modo oscuro";
+}
+
+function cjAplicarTema(esOscuro) {
+  document.documentElement.classList.toggle("cj-dark", esOscuro);
+  cjActualizarBotonTema(esOscuro);
+}
+
+function cjProximoCambio(ahora) {
+  const local = new Date(ahora.getTime() + cjZonaMonterrey * 3600000);
+  const anio = local.getUTCFullYear();
+  const mes = local.getUTCMonth();
+  const dia = local.getUTCDate();
+  const base = Date.UTC(anio, mes, dia, 0, 0, 0);
+  const eventos = [
+    base + cjHoraSolar(local, true) * 3600000 - cjZonaMonterrey * 3600000,
+    base + cjHoraSolar(local, false) * 3600000 - cjZonaMonterrey * 3600000
+  ];
+  for (const evento of eventos) {
+    if (evento > ahora.getTime()) return new Date(evento);
+  }
+  const manana = new Date(Date.UTC(anio, mes, dia + 1, 0, 0, 0));
+  return new Date(manana.getTime() + cjHoraSolar(manana, true) * 3600000 - cjZonaMonterrey * 3600000);
+}
+
+let cjTimerTema = null;
+
+function cjProgramarCambioTema() {
+  if (cjTimerTema !== null) clearTimeout(cjTimerTema);
+  const ahora = new Date();
+  const proximo = cjProximoCambio(ahora);
+  const espera = Math.max(0, proximo.getTime() - ahora.getTime());
+  cjTimerTema = setTimeout(() => {
+    cjTimerTema = null;
+    cjAplicarTema(cjSol.fase(new Date()) === "noche");
+    cjProgramarCambioTema();
+  }, espera);
+}
+
+function cjIniciarTema() {
+  cjAplicarTema(cjSol.fase(new Date()) === "noche");
+  const boton = document.getElementById("cj-theme-button");
+  if (boton) {
+    boton.addEventListener("click", () => {
+      cjActualizarBotonTema(document.documentElement.classList.contains("cj-dark"));
+      cjProgramarCambioTema();
+    });
+  }
+  cjProgramarCambioTema();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", cjIniciarTema);
+} else {
+  cjIniciarTema();
+}
 </script>
 <script id="adaptador-motor">
 var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5InzbLG63IQUnHcKW0LZSCVF8TD2EKeZcXNA7ZJoJAoG0bck69TvPZTDcUVh/exec", CLIENT_ID: "545575090216-0sbn33fujkca7hur7m4poi2t54gr373a.apps.googleusercontent.com" };
@@ -3153,7 +3269,10 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return result;
   };
   nav = function(tab) {
-    if (tab !== S.tab) newDraftIssued = false;
+    if (tab !== S.tab) {
+      newDraftIssued = false;
+      borradorNuevoVisto = "";
+    }
     const result = originalNav.apply(this, arguments);
     if (tab === "calendar" && S.tab === "calendar") refreshMonth();
     return result;
@@ -3246,6 +3365,129 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const pendingRequests = new Map();
   let emisionEnCurso = false;
   let newDraftIssued = false;
+  let emisionVisible;
+  let borradorNuevoVisto = "";
+  const clavesReserva = "cabin start end hourIn hourOut people people2 authorized treatment name address canal total paymentDate paymentAmount paymentMethod paySchedule platform platformId platformGross platformNet note docDate docFrom docTo docPeople docPaid docTotal".split(" ");
+  const clavesImportes = "base extraHours hourPrice extraPeople personPrice abonos signDate signTime balanceDate accessFrom accessTo amenities inventory cinemaConditions".split(" ");
+  const datosReserva = () => [Object.fromEntries(clavesReserva.map(key => [key, S[key]])),
+    Object.fromEntries(clavesImportes.map(key => [key, V2[key]]))];
+  const reservaInicial = JSON.stringify(datosReserva());
+  const claveBorrador = (tipo, reserva = "", servicio = "") => "cj-borrador:" + JSON.stringify([tipo, reserva, servicio]);
+  const claveReserva = () => claveBorrador("reserva-" + S.type);
+  const formulariosDocumento = new WeakMap();
+
+  function cerrarReserva() {
+    const [reserva, importes] = JSON.parse(reservaInicial);
+    Object.assign(S, reserva);
+    Object.assign(V2, importes);
+    nav("calendar");
+  }
+
+  function dialogoBorrador(titulo, acciones) {
+    modal(titulo, "", acciones.map(([text], i) => ({ text, secondary:i === 0, fn:"" })));
+    const wrap = document.querySelector("#modalRoot .modal-wrap");
+    wrap.dataset.cjBorrador = "";
+    const panel = wrap.querySelector(".modal");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-label", titulo);
+    wrap.onclick = event => { if (event.target === wrap) closeModal(); };
+    wrap.querySelectorAll(".btn").forEach((button, i) => {
+      button.onclick = () => { closeModal(); acciones[i][1]?.(); };
+    });
+  }
+
+  window.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !document.querySelector("#modalRoot [data-cj-borrador]")) return;
+    event.stopImmediatePropagation();
+    closeModal();
+  }, true);
+
+  function ofrecerBorrador(key, continuar) {
+    let datos;
+    try { datos = JSON.parse(localStorage.getItem(key)); } catch { return; }
+    if (!datos) return;
+    dialogoBorrador("Tienes un borrador guardado", [
+      ["Descartar", () => { try { localStorage.removeItem(key); } catch {} }],
+      ["Continuar", () => continuar(datos)]
+    ]);
+  }
+
+  function camposDocumento(form) {
+    return [...form.querySelectorAll("input:not([type=hidden]):not([type=file]), select, textarea")]
+      .filter(campo => campo.name || campo.id);
+  }
+
+  function datosDocumento(form) {
+    return camposDocumento(form).map(campo => [campo.name || campo.id, campo.value, campo.checked]);
+  }
+
+  document.addEventListener("submit", event => {
+    const host = event.target.closest("#cj-contract-modal, #cj-flow-page");
+    const state = formulariosDocumento.get(host);
+    if (state) state.campos = datosDocumento(event.target);
+  }, true);
+
+  function prepararCierre() {
+    const host = directorRoot();
+    const form = host?.querySelector(".cj-contract-form");
+    if (form && !formulariosDocumento.has(host)) {
+      const key = claveBorrador(form.dataset.clave, form.elements.reserva?.value, form.elements.servicio?.value);
+      formulariosDocumento.set(host, { key });
+      ofrecerBorrador(key, datos => {
+        const pendientes = datos.slice();
+        for (const campo of camposDocumento(form)) {
+          const i = pendientes.findIndex(([name, value]) => name === (campo.name || campo.id) &&
+            (!["checkbox", "radio"].includes(campo.type) || value === campo.value));
+          if (i < 0) continue;
+          const [, value, checked] = pendientes.splice(i, 1)[0];
+          campo.value = value;
+          if (checked !== null) campo.checked = checked;
+          campo.dispatchEvent(new Event("input", { bubbles:true }));
+          campo.dispatchEvent(new Event("change", { bubbles:true }));
+        }
+      });
+    }
+    if (S.tab !== "new" || S.screen !== "form" || (host && host !== app)) return;
+    if (!app.querySelector(":scope > .v31-cierre")) {
+      app.insertAdjacentHTML("afterbegin", '<button type="button" class="v31-cierre" aria-label="Cerrar">×</button>');
+    }
+    const key = claveReserva();
+    if (borradorNuevoVisto === key) return;
+    borradorNuevoVisto = key;
+    ofrecerBorrador(key, ([reserva, importes]) => {
+      Object.assign(S, reserva);
+      Object.assign(V2, importes);
+      render();
+    });
+  }
+
+  document.addEventListener("click", event => {
+    const close = event.target.closest("button.v31-cierre");
+    const host = close?.closest("#cj-contract-modal, #cj-flow-page, #app");
+    if (!host || close.closest("[data-exito]") ||
+        (host === app && (S.tab !== "new" || S.screen !== "form"))) return;
+    event.stopImmediatePropagation();
+    if (emisionVisible?.root === host) {
+      dialogoBorrador("Generando documento", [["Seguir en segundo plano", emisionVisible.seguir], ["Esperar"]]);
+      return;
+    }
+    const preview = host.querySelector('[data-cj-preview][aria-busy="true"]');
+    const salir = host === app ? cerrarReserva : cjDirectorClose;
+    const guardar = () => {
+      const state = formulariosDocumento.get(host);
+      const form = host.querySelector(".cj-contract-form");
+      try {
+        localStorage.setItem(state?.key || claveReserva(),
+          JSON.stringify(state ? (form ? datosDocumento(form) : state.campos) : datosReserva()));
+      } catch {}
+      salir();
+    };
+    dialogoBorrador("¿Cerrar el formulario?", preview ?
+      [["Cancelar", salir], ["Guardar borrador", guardar]] :
+      [["Salir sin guardar", salir], ["Guardar borrador", guardar]]);
+  }, true);
+
   const originalNextNew = nextNew;
   nextNew = function() {
     if (S.step < 3 && !document.querySelector("#modalRoot .modal-wrap")) return originalNextNew.apply(this, arguments);
@@ -3254,6 +3496,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const originalPrefill = prefill;
   prefill = function() {
     newDraftIssued = false;
+    borradorNuevoVisto = "";
     return originalPrefill.apply(this, arguments);
   };
 
@@ -3345,6 +3588,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 
   function schedulePreviews() {
     prepareDocumentScreens();
+    prepararCierre();
     const liveRoots = new Set([app, document.getElementById("cj-floating"), directorRoot()]);
     for (const region of [...liveRoots].filter(Boolean)) {
       for (const total of region.querySelectorAll(".card > .sub")) {
@@ -3365,6 +3609,10 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           const actions = card.querySelector(".cj-contract-actions");
           actions.insertAdjacentHTML("afterbegin", '<button type="button" class="btn secondary" data-cj-preview>Ver vista previa</button>');
           preview = actions.firstElementChild;
+          const atras = actions.querySelector('[onclick^="cjDirectorEdit()"]');
+          atras.textContent = "Atrás";
+          atras.insertAdjacentHTML("beforebegin", '<button type="button" class="btn secondary" hidden>Compartir borrador</button><button type="button" class="btn secondary" hidden>Descargar</button>');
+          buttons.push(...actions.querySelectorAll("button[hidden]"));
           paper.hidden = true;
         }
         draft.hidden = true;
@@ -3388,6 +3636,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           draft.hidden = false;
           status.hidden = false;
           preview.disabled = true;
+          preview.setAttribute("aria-busy", "true");
           status.textContent = automatico ? "Reconectando…" : "Generando vista previa…";
           const result = await cachedPdf(key, async () => {
             if (!fileId) {
@@ -3398,6 +3647,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
             return fetchPdf(fileId);
           });
           if (!paper.isConnected) return;
+          preview.removeAttribute("aria-busy");
           status.textContent = result.ok ? (director ? "Sin folio: la vista previa no genera un documento definitivo." : "") : message(result);
           preview.disabled = result.ok;
           preview.textContent = result.ok ? "Ver vista previa" : "Reintentar";
@@ -3413,6 +3663,10 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           frame.src = result.url;
           frame.hidden = false;
           buttons.forEach(button => { button.hidden = false; });
+          if (director) {
+            buttons[0].onclick = () => cjDocumentoReal.cjSharePdf(result);
+            buttons[1].onclick = () => cjDocumentoReal.cjDownloadPdf(result);
+          }
         };
         preview.onclick = () => cargar();
       }
@@ -3435,27 +3689,50 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const key = JSON.stringify([action, payload]);
     if (!pendingRequests.has(key)) pendingRequests.set(key, crypto.randomUUID());
     const plataforma = action === "reserva.plataforma";
-    const tiposReserva = !plataforma && S.tab === "new" && !flowRoot ? newKindSelector() : "";
+    const hostFormulario = flowRoot || app;
+    const panel = flowRoot?.querySelector(":scope > .cj-contract-panel, :scope > .card") || app;
+    const origen = v31Estado.origen?.tipo === "ficha" ? "ficha" : "documento";
+    const draftKey = formulariosDocumento.get(hostFormulario)?.key || claveReserva();
     const nombre = ({
       CONVENIO_MODIFICACION:"convenio de modificación", CONVENIO_CAMBIO_TITULAR:"convenio de cambio de titular",
       CINE_CONVENIO_MODIFICACION:"convenio de modificación de cine", CINE_CONVENIO_CAMBIO_TITULAR:"convenio de cambio de titular de cine",
       CINE_ADICIONAL:"contrato de cine adicional", CINE_PARCIAL:"contrato de cine parcial", CANCELACION:"cancelación"
     })[payload.clave] || "contrato de hospedaje";
-    if (!plataforma) {
-      closeModal();
+    if (!plataforma) closeModal();
+    let enPrimerPlano = true;
+    const aviso = document.createElement("div");
+    aviso.className = "cj-contract-status";
+    aviso.innerHTML = '<p role="status"></p><button type="button" class="btn secondary">Seguir trabajando</button>';
+    aviso.firstElementChild.textContent = "Generando " + nombre + "… Puedes esperar aquí o seguir trabajando; te avisamos cuando esté listo.";
+    const seguir = () => {
+      enPrimerPlano = false;
+      emisionVisible = null;
+      aviso.remove();
       if (flowRoot) cjDirectorClose();
-      else nav("calendar");
-    }
+      else cerrarReserva();
+      avisoEmision.textContent = "Generando " + nombre + "…";
+      document.body.append(avisoEmision);
+    };
+    aviso.lastElementChild.onclick = seguir;
+
+    const controles = panel.querySelectorAll(".v2-actions, .cj-contract-actions, :scope > .buttons, :scope > .segment, select[onchange^='S.type=']");
     const enviar = async () => {
       if (emisionEnCurso) return;
       emisionEnCurso = true;
       if (button) button.disabled = true;
-      if (!plataforma) {
+      if (!plataforma && enPrimerPlano && panel.isConnected && (flowRoot || S.tab === "new")) {
+        emisionVisible = { root:hostFormulario, seguir };
+        controles.forEach(control => { control.inert = true; });
+        panel.querySelector(".v2-actions, .cj-contract-actions")?.before(aviso);
+        if (!aviso.isConnected) panel.append(aviso);
+        aviso.scrollIntoView({ block:"nearest" });
+      } else if (!plataforma) {
         avisoEmision.textContent = "Generando " + nombre + "…";
         document.body.append(avisoEmision);
       }
       try {
         const resultadoPendiente = await call(action, { ...payload, request_id:pendingRequests.get(key) });
+        if (emisionVisible?.root === hostFormulario && document.querySelector("#modalRoot [data-cj-borrador]")) closeModal();
         if (!resultadoPendiente.ok) {
           if (plataforma) return alert(message(resultadoPendiente));
           if (resultadoPendiente.code === "PERSONAS_ORIGINALES_REQUERIDAS") {
@@ -3494,26 +3771,30 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           extraReservations.delete(id);
         }
         loadNotices(true);
+        try { localStorage.removeItem(draftKey); } catch {}
         if (plataforma) {
           S.platformId = resultadoPendiente.identificador || S.platformId;
           reservationSuccess(resultadoPendiente);
           loadCalendar(S.year, S.month);
         } else {
-          const host = ventanaDocumento();
-          const origen = document.querySelector("#sideRoot .side-panel") ? "ficha" : "documento";
-          const view = v31MontarExito(host.firstElementChild, resultadoPendiente.folio, origen, resultadoPendiente);
-          if (tiposReserva) {
-            view.insertAdjacentHTML("afterbegin", tiposReserva);
-            for (const control of view.querySelectorAll(".segment button, select")) {
-              control.disabled = true;
-              control.setAttribute("aria-disabled", "true");
-            }
+          const enFormulario = enPrimerPlano && aviso.isConnected;
+          if (enFormulario && !flowRoot) {
+            S.cjEmissionResult = resultadoPendiente;
+            S.screen = "success";
+            render();
+          } else {
+            const target = enFormulario ? panel : ventanaDocumento().firstElementChild;
+            v31MontarExito(target, resultadoPendiente.folio, origen, resultadoPendiente);
+            v31Animar(target, 1);
           }
-          v31Animar(host.firstElementChild, 1);
+          if (enFormulario) window.scrollTo(0, 0);
         }
         pendingRequests.delete(key);
       } finally {
         emisionEnCurso = false;
+        emisionVisible = null;
+        aviso.remove();
+        controles.forEach(control => { control.inert = false; });
         avisoEmision.remove();
         if (button) button.disabled = false;
       }
@@ -3540,10 +3821,19 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     recargarFicha();
   }
 
+  const originalPaso = v31Paso;
+  v31Paso = function() {
+    if (emisionVisible) return v31Bloquear(emisionVisible.root);
+    return originalPaso.apply(this, arguments);
+  };
+
   const originalSalir = v31Salir;
   v31Salir = function(control) {
     if (control.closest("#cj-documento-final")) return cerrarDocumento();
-    return originalSalir.apply(this, arguments);
+    const result = originalSalir.apply(this, arguments);
+    loadCalendar(S.year, S.month);
+    recargarFicha();
+    return result;
   };
 
   function reservationSuccess(result) {
@@ -3608,6 +3898,13 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   };
 
   newReservation = function() {
+    if (S.screen === "success" && S.type !== "platform" && S.cjEmissionResult) {
+      S.step = 4;
+      const resultado = S.cjEmissionResult;
+      v31MontarExito(app, resultado.folio, "nueva", resultado);
+      v31Animar(app, 1);
+      return;
+    }
     const result = originalNewReservation.apply(this, arguments);
     if (S.screen === "success" && S.type === "platform" && S.cjEmissionResult) {
       const title = app.querySelector(".card.status h3");
