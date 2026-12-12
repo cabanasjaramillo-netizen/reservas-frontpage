@@ -2689,6 +2689,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   avisoMes.setAttribute("role", "status");
   const recordsById = new Map();
   const extraReservations = new Map();
+  const refundProposals = new Map();
   let noticesRequest;
   let notices;
   const refundDrafts = new WeakMap();
@@ -2767,6 +2768,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
         cargasMes.clear();
         recordsById.clear();
         extraReservations.clear();
+        refundProposals.clear();
         detailLoads.clear();
         cjV3LoginState(result.code === "FORBIDDEN" ? "sin-permiso" : "normal");
       }
@@ -3012,9 +3014,12 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return days;
   }
 
+  function partialCabinFree(code, date) {
+    return resourceFree("CINE", date) && resourceFree(code, date);
+  }
+
   cjCinemaConflict = function() {
-    return cjDates().some(date => !resourceFree("CINE", date) ||
-      !Object.keys(partialCabins).some(code => resourceFree(code, date)));
+    return !Object.keys(partialCabins).some(code => partialCabinFree(code, S.selected));
   };
 
   let cinePickerDate;
@@ -3123,6 +3128,9 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const panel = document.querySelector("#sideRoot .side-panel");
       const row = res.find(entry => entry.id === S.selectedRes);
       if (panel && row) {
+        if (panel.querySelector(`button[onclick^="cjDirectorOpen('CANCELACION'"]`)) {
+          refundProposal(row.id, cjLocalToday());
+        }
         const cine = panel.querySelector(`button[onclick^="cjDirectorOpen('CINE_ADICIONAL'"]`);
         if (cine) {
           cine.textContent = "Contrato de cine adicional";
@@ -3203,6 +3211,44 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     });
     return originalDocuments.apply(this, arguments);
   };
+  const normalizeSearch = input => String(input ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  docResults = function(query) {
+    const term = normalizeSearch(query).trim();
+    const rows = new Map();
+    for (const groups of cacheMeses.values()) {
+      for (const group of groups) {
+        for (const entry of group.ocupaciones) {
+          if (entry.estado === "BLOQUEADO" || entry.estado === "CINE" || !Object.hasOwn(cabinNames, entry.codigo)) continue;
+          rows.set(entry.reserva, {
+            id:entry.reserva, name:entry.titular, cabin:cabinNames[entry.codigo],
+            start:localTime(entry.entrada_min).slice(0, 10)
+          });
+        }
+      }
+    }
+    for (const row of res) {
+      if (!row.id.includes("-CINE-")) rows.set(row.id, row);
+    }
+    for (const [id, row] of extraReservations) rows.set(id, row);
+    const noticeDocs = new Map();
+    for (const notice of notices?.avisos || []) {
+      if (!rows.has(notice.reserva)) rows.set(notice.reserva, { id:notice.reserva, name:notice.titular });
+      if (notice.documento) {
+        if (!noticeDocs.has(notice.reserva)) noticeDocs.set(notice.reserva, []);
+        noticeDocs.get(notice.reserva).push(notice.documento);
+      }
+    }
+    const matches = [...rows.values()].filter(row =>
+      [row.id, row.name, ...(recordsById.get(row.id)?.documentos || []).map(doc => doc.folio),
+        ...(noticeDocs.get(row.id) || [])].some(candidate => normalizeSearch(candidate).includes(term)));
+    return matches.length ? matches.map(row => {
+      const button = document.createElement("button");
+      button.className = S.docRes === row.id ? "selected" : "";
+      button.setAttribute("onclick", `openDocsReservation(${JSON.stringify(row.id)})`);
+      button.innerHTML = `<b>${esc(row.id)}</b> · ${esc(row.name)}${row.start ? `<div class="sub">${esc(row.cabin)} · ${iso(row.start)}</div>` : ""}`;
+      return button.outerHTML;
+    }).join("") : '<div class="empty">No se encontraron reservas.</div>';
+  };
   openDocsForRes = function(id) {
     return withReservation(id, () => originalDocsForRes.apply(this, arguments));
   };
@@ -3268,6 +3314,22 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     refreshMonth();
     return result;
   };
+  // Las copias de las pestañas durante el gesto son solo visuales.
+  new MutationObserver(() => {
+    const stage = document.getElementById("cj-page-swipe-stage");
+    if (stage) stage.inert = true;
+  }).observe(document.body, { childList:true });
+
+  const originalV31Host = v31Host;
+  v31Host = function() {
+    const host = originalV31Host();
+    const event = window.event;
+    // El encabezado de Nueva reserva deja el gesto al controlador de pestañas.
+    if (host === app && S.screen === "form" && event?.type === "touchstart" &&
+        event.target.closest("#app > .heading")) return null;
+    return host;
+  };
+
   nav = function(tab) {
     if (tab !== S.tab) {
       newDraftIssued = false;
@@ -3769,6 +3831,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
           detailLoads.delete(id);
           recordsById.delete(id);
           extraReservations.delete(id);
+          refundProposals.delete(id);
         }
         loadNotices(true);
         try { localStorage.removeItem(draftKey); } catch {}
@@ -4071,6 +4134,21 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     return { clave:form.dataset.clave, reserva:form.elements.reserva?.value, servicio:form.elements.servicio?.value };
   }
 
+  function refundProposal(reserva, date) {
+    if (!refundProposals.has(reserva)) refundProposals.set(reserva, new Map());
+    const dates = refundProposals.get(reserva);
+    if (!dates.has(date)) {
+      const entry = {};
+      dates.set(date, entry);
+      entry.request = call("reembolso.propuesta", { reserva, fecha_aviso:date }).then(result => {
+        if (result.ok) entry.result = result;
+        else dates.delete(date);
+        return result;
+      });
+    }
+    return dates.get(date);
+  }
+
   const refundMoney = cents => new Intl.NumberFormat("en-US", { style:"currency", currency:"USD" }).format(cents / 100) + " MXN";
   async function updateRefund(form) {
     const notice = form.querySelector("#cancel-fecha-aviso");
@@ -4087,8 +4165,9 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     }
     if (state.date !== date || (!state.result?.ok && !state.request)) {
       state.date = date;
-      state.result = null;
-      state.request = call("reembolso.propuesta", { reserva, fecha_aviso:date });
+      const proposal = refundProposal(reserva, date);
+      state.result = proposal.result;
+      state.request = proposal.result ? null : proposal.request;
     }
     if (state.request) {
       const request = state.request;
@@ -4128,7 +4207,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       return updateRefund(form);
     }
     const row = res.find(entry => entry.id === S.selectedRes);
-    if (row) call("reembolso.propuesta", { reserva:row.id, fecha_aviso:cjLocalToday() }).then(result => {
+    if (row) refundProposal(row.id, cjLocalToday()).request.then(result => {
       if (result.ok && Number(el.value) * 100 > result.pagado_cents) el.setCustomValidity("Importe inválido o superior al recibido");
     });
     return originalValidateRefund.apply(this, arguments);
@@ -4137,7 +4216,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   toggleRefundOverride = async function(on) {
     const row = res.find(entry => entry.id === S.selectedRes);
     if (!row) return;
-    const result = await call("reembolso.propuesta", { reserva:row.id, fecha_aviso:cjLocalToday() });
+    const result = await refundProposal(row.id, cjLocalToday()).request;
     if (!result.ok) return alert(message(result));
     if (S.selectedRes !== row.id) return;
     originalRefundOverride.apply(this, arguments);
@@ -4433,8 +4512,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const selected = date.value;
     const update = () => {
       if (!cabin.isConnected || selected !== date.value) return;
-      const free = resourceFree("CINE", selected);
-      for (const option of cabin.options) option.disabled = !free || !resourceFree(resourceOf(option), selected);
+      for (const option of cabin.options) option.disabled = !partialCabinFree(resourceOf(option), selected);
       if (cabin.selectedOptions[0]?.disabled || !cabin.value) {
         cabin.selectedIndex = [...cabin.options].findIndex(option => !option.disabled);
       }
