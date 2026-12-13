@@ -2999,10 +2999,15 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     };
   }
 
+  function dayOccupations(resource, date) {
+    return cacheMeses.get(date.slice(0, 7))?.find(item => item.recurso === resource)
+      ?.ocupaciones.filter(entry => !["BORRADOR", "ANULADO", "CANCELADO"].includes(entry.estado)) || [];
+  }
+
   function resourceFree(resource, date) {
     const group = cacheMeses.get(date.slice(0, 7))?.find(item => item.recurso === resource);
     const start = minutesAt(date, "00:00");
-    return !!group && !group.ocupaciones.some(entry => entry.estado !== "BORRADOR" &&
+    return !!group && !dayOccupations(resource, date).some(entry =>
       entry.entrada_min < start + 1440 && entry.salida_min > start);
   }
 
@@ -3015,7 +3020,10 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   }
 
   function partialCabinFree(code, date) {
-    return resourceFree("CINE", date) && resourceFree(code, date);
+    const start = minutesAt(date, "00:00");
+    return resourceFree("CINE", date) && !dayOccupations(code, date).some(entry =>
+      entry.entrada_min < start + 1440 && entry.salida_min > start &&
+      (entry.entrada_min >= start || entry.salida_min > start + 1320));
   }
 
   cjCinemaConflict = function() {
@@ -3317,25 +3325,35 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   // Las copias de las pestañas durante el gesto son solo visuales.
   new MutationObserver(() => {
     const stage = document.getElementById("cj-page-swipe-stage");
-    if (stage) stage.inert = true;
+    if (stage) {
+      stage.inert = true;
+      if (S.tab === "new" && S.screen === "form" && app.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    }
   }).observe(document.body, { childList:true });
 
   const originalV31Host = v31Host;
   v31Host = function() {
     const host = originalV31Host();
     const event = window.event;
-    // El encabezado de Nueva reserva deja el gesto al controlador de pestañas.
-    if (host === app && S.screen === "form" && event?.type === "touchstart" &&
-        event.target.closest("#app > .heading")) return null;
+    if (host === app && S.screen === "form" && event?.type === "touchstart") return null;
     return host;
   };
 
+  let pasoReserva = 0;
   nav = function(tab) {
-    if (tab !== S.tab) {
+    const previousTab = S.tab;
+    if (previousTab === "new" && tab !== "new") pasoReserva = S.screen === "form" ? S.step : 0;
+    if (tab !== previousTab) {
       newDraftIssued = false;
       borradorNuevoVisto = "";
     }
     const result = originalNav.apply(this, arguments);
+    if (previousTab !== "new" && tab === "new" && S.screen === "form" && pasoReserva) {
+      S.step = pasoReserva;
+      render();
+    }
     if (tab === "calendar" && S.tab === "calendar") refreshMonth();
     return result;
   };
@@ -3433,6 +3451,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   const clavesImportes = "base extraHours hourPrice extraPeople personPrice abonos signDate signTime balanceDate accessFrom accessTo amenities inventory cinemaConditions".split(" ");
   const datosReserva = () => [Object.fromEntries(clavesReserva.map(key => [key, S[key]])),
     Object.fromEntries(clavesImportes.map(key => [key, V2[key]]))];
+  V2.hourPrice = 400;
   const reservaInicial = JSON.stringify(datosReserva());
   const claveBorrador = (tipo, reserva = "", servicio = "") => "cj-borrador:" + JSON.stringify([tipo, reserva, servicio]);
   const claveReserva = () => claveBorrador("reserva-" + S.type);
@@ -3442,6 +3461,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     const [reserva, importes] = JSON.parse(reservaInicial);
     Object.assign(S, reserva);
     Object.assign(V2, importes);
+    entradaPredeterminada = accesoPredeterminado = "14:00";
+    S.step = 0;
     nav("calendar");
   }
 
@@ -3552,17 +3573,50 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
 
   const originalNextNew = nextNew;
   nextNew = function() {
+    if (S.step === 0) updateLodgingHours();
     if (S.step < 3 && !document.querySelector("#modalRoot .modal-wrap")) return originalNextNew.apply(this, arguments);
+  };
+
+  function resetBookingHours() {
+    S.hourIn = entradaPredeterminada = "14:00";
+    S.hourOut = "12:00";
+    V2.accessFrom = accesoPredeterminado = "14:00";
+    V2.hourPrice = 400;
+  }
+
+  const originalOpenFloating = cjOpenFloating;
+  cjOpenFloating = function() {
+    if (!cjUnavailable(CJ.resource) && CJ.resource !== "Cine parcial") resetBookingHours();
+    return originalOpenFloating.apply(this, arguments);
   };
 
   const originalPrefill = prefill;
   prefill = function() {
     newDraftIssued = false;
     borradorNuevoVisto = "";
+    resetBookingHours();
     return originalPrefill.apply(this, arguments);
   };
 
+  function extraHours() {
+    const nights = Math.max(1, (minutesAt(S.end, "00:00") - minutesAt(S.start, "00:00")) / 1440);
+    const stay = minutesAt(S.end, S.hourOut) - minutesAt(S.start, S.hourIn);
+    return Math.max(0, Math.ceil(stay / 60 - nights * 24 + 2)) || 0;
+  }
+
+  const originalDirectTotal = directTotal;
+  directTotal = function() {
+    const hours = extraHours();
+    V2.extraHours = Math.max(0, hours - 1);
+    return originalDirectTotal.apply(this, arguments).replace(
+      v2Input("Horas extra", "extraHours", "number", V2.extraHours, 'min="0"'),
+      v2Input("Horas extra", "extraHours", "number", hours, 'readonly aria-describedby="cj-tolerancia"')
+        .replace(/ oninput="[^"]*"/, "") +
+        '<p id="cj-tolerancia" class="v2-note">La primera hora es de tolerancia y no se cobra.</p>');
+  };
+
   function lodgingData() {
+    const hours = extraHours();
     const mariposa = S.cabin === "Mariposa";
     const caimanGuests = mariposa ? "" : String(S.people);
     const mariposaGuests = mariposa ? String(S.people) : S.cabin === "Ambas" ? String(S.people2) : "";
@@ -3573,7 +3627,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       huespedesCaiman:caimanGuests, huespedesMariposa:mariposaGuests,
       ...(Number(caimanGuests) > 14 ? { autorizacionCaiman:S.authorized } : {}),
       ...(Number(mariposaGuests) > 10 ? { autorizacionMariposa:S.authorized } : {}),
-      rentaBase:String(V2.base), horasExtra:String(V2.extraHours), costoHoraExtra:String(V2.hourPrice),
+      rentaBase:String(V2.base), horasExtra:String(hours), horasTolerancia:hours ? "1" : "0", costoHoraExtra:String(V2.hourPrice),
       personasExtra:String(V2.extraPeople), costoPersonaExtra:String(V2.personPrice),
       fechaFirma:V2.signDate, horaFirma:V2.signTime, fechaLimiteSaldo:V2.balanceDate,
       pagos:V2.abonos.map(payment => ({
@@ -4060,8 +4114,82 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     document.getElementById("cj-v3-signed")?.scrollIntoView({ behavior:"smooth" });
   };
   const minutesAt = (date, time) => Date.parse(date + "T" + time + ":00Z") / 60000 + 360;
+  const hour = minute => localTime(minute).slice(11, 16);
+  let entradaPredeterminada = "14:00";
+  let accesoPredeterminado = "14:00";
+
+  function preparation(date, codes, arrival) {
+    const start = minutesAt(date, "00:00");
+    const key = arrival ? "salida_min" : "entrada_min";
+    const times = codes.flatMap(code => dayOccupations(code, date))
+      .map(entry => entry[key]).filter(time => time >= start && time < start + 1440);
+    return arrival ? Math.max(...times) : Math.min(...times);
+  }
+
+  function setScheduleDefault(input, previous, value) {
+    if (input.value === previous && input.value !== value) {
+      input.value = input.defaultValue = value;
+      input.dispatchEvent(new Event("input", { bubbles:true }));
+      const label = input.parentElement.querySelector(".cj-picker-value");
+      if (label) {
+        const [hours, minutes] = value.split(":").map(Number);
+        label.textContent = new Date(2026, 0, 1, hours, minutes)
+          .toLocaleTimeString("es-MX", { hour:"numeric", minute:"2-digit", hour12:true });
+      }
+    }
+  }
+
+  function checkPreparation(input, date, boundary, arrival) {
+    const limit = boundary + (arrival ? 120 : -120);
+    const time = minutesAt(date, input.value);
+    const invalid = arrival ? time < limit : time > limit;
+    const message = invalid && Number.isFinite(boundary) ? (arrival
+      ? `La cabaña se desocupa a las ${hour(boundary)}; la entrada más temprana es a las ${hour(limit)}.`
+      : `La siguiente entrada es a las ${hour(boundary)}; la salida más tarde es a las ${hour(limit)}.`) : "";
+    input.setCustomValidity(message);
+    const container = input.closest(".field");
+    let notice = container.querySelector(".v31-error-texto");
+    if (message && !notice) {
+      container.insertAdjacentHTML("beforeend", '<p class="v31-error-texto" role="alert"></p>');
+      notice = container.lastElementChild;
+    }
+    if (message && notice.textContent !== message) notice.textContent = message;
+    if (!message && notice?.textContent.includes(" es a las ")) notice.remove();
+    return !message;
+  }
+
+  function updateLodgingHours() {
+    const input = app.querySelector("#hourIn");
+    const output = app.querySelector("#hourOut");
+    if (!input || !output) return true;
+    const codes = S.cabin === "Ambas" ? Object.keys(partialCabins) :
+      Object.keys(partialCabins).filter(code => partialCabins[code] === S.cabin);
+    const previous = preparation(S.start, codes, true);
+    const next = preparation(S.end, codes, false);
+    const earliest = Math.max(minutesAt(S.start, "14:00"), previous + 120);
+    if (Number.isFinite(earliest) && earliest < minutesAt(S.start, "00:00") + 1440) {
+      const earliestHour = hour(earliest);
+      setScheduleDefault(input, entradaPredeterminada, earliestHour);
+      entradaPredeterminada = earliestHour;
+    }
+    const arrivalValid = checkPreparation(input, S.start, previous, true);
+    const departureValid = checkPreparation(output, S.end, next, false);
+    return arrivalValid && departureValid;
+  }
+
+  const originalPlatformForm = platformForm;
+  platformForm = function() {
+    originalPlatformForm.apply(this, arguments);
+    app.querySelector("#end").closest(".two").insertAdjacentHTML("afterend",
+      `<div class="two">${field("Hora de entrada", "hourIn", "time")}${field("Hora de salida", "hourOut", "time")}</div>`);
+  };
+
   function submitFlow() {
-    if (emisionEnCurso) return;
+    if (emisionEnCurso || !updateLodgingHours()) return;
+    if (!S.hourIn || !S.hourOut) {
+      v31Bloquear(app, [...app.querySelectorAll("#hourIn, #hourOut")].filter(input => !input.value));
+      return;
+    }
     S.validation = true;
     if (!S.platformId.trim() || !S.name.trim() || Number(S.people) < 1 ||
         S.platformGross === "" || S.platformNet === "" ||
@@ -4290,7 +4418,11 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const host = form.closest("#cj-contract-modal, #cj-flow-page");
       if (host.dataset.cineCabana) cabin.value = host.dataset.cineCabana;
       cabin.addEventListener("change", () => { host.dataset.cineCabana = cabin.value; });
-      const update = () => updatePartialCabins(date, cabin, option => option.value);
+      const update = () => updatePartialCabins(date, cabin, option => option.value, form.elements.horaAccesoInicio);
+      cabin.addEventListener("change", update);
+      const access = form.elements.horaAccesoInicio;
+      access.addEventListener("input", () => checkPreparation(access, date.value,
+        preparation(date.value, [cabin.value], true), true));
       date.addEventListener("input", update);
       date.addEventListener("change", update);
       update();
@@ -4508,7 +4640,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     target.replaceChildren(list);
   }
 
-  function updatePartialCabins(date, cabin, resourceOf) {
+  function updatePartialCabins(date, cabin, resourceOf, access) {
     const selected = date.value;
     const update = () => {
       if (!cabin.isConnected || selected !== date.value) return;
@@ -4518,8 +4650,20 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       }
       cabin.setCustomValidity(cabin.value ? "" : "No hay cabañas libres para el cine en esta fecha.");
       if (cabin.id === "cabin" && cabin.value) S.cabin = cabin.value;
+      if (!access || !cabin.value) return;
+      const boundary = preparation(selected, [resourceOf(cabin.selectedOptions[0])], true);
+      const accessHour = hour(Math.max(minutesAt(selected, "14:00"), boundary + 120));
+      const previous = access.cjDefault ?? (access.id === "accessFrom" ? accesoPredeterminado : "17:00");
+      setScheduleDefault(access, previous, accessHour);
+      access.cjDefault = accessHour;
+      if (access.id === "accessFrom") accesoPredeterminado = accessHour;
+      checkPreparation(access, selected, boundary, true);
     };
     update();
+    loadScheduleMonth(selected, update);
+  }
+
+  function loadScheduleMonth(selected, update) {
     if (selected && !cacheMeses.has(selected.slice(0, 7))) {
       const [year, month] = selected.split("-").map(Number);
       requestMonth(year, month - 1).then(update);
@@ -4546,14 +4690,42 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       }
     }
     for (const node of pdfPendientes.keys()) if (!node.isConnected) pdfPendientes.delete(node);
+    const hourIn = app.querySelector("#hourIn");
+    if (S.tab === "new" && S.screen === "form" && hourIn && !prepared.has(hourIn)) {
+      prepared.add(hourIn);
+      const update = () => {
+        if (!hourIn.isConnected) return;
+        updateLodgingHours();
+      };
+      for (const id of ["start", "end", "hourIn", "hourOut"]) {
+        const input = app.querySelector("#" + id);
+        input?.addEventListener("input", () => {
+          update();
+          if (id === "start" || id === "end") loadScheduleMonth(input.value, update);
+        });
+      }
+      update();
+      loadScheduleMonth(S.start, update);
+      if (S.start.slice(0, 7) !== S.end.slice(0, 7)) loadScheduleMonth(S.end, update);
+    }
     const date = app.querySelector("#docDate");
     const cabin = S.type === "cine-parcial" && app.querySelector("#cabin");
     if (date && cabin && !prepared.has(cabin)) {
       prepared.add(cabin);
       const update = () => updatePartialCabins(date, cabin,
-        option => Object.keys(partialCabins).find(code => partialCabins[code] === option.value));
+        option => Object.keys(partialCabins).find(code => partialCabins[code] === option.value),
+        app.querySelector("#accessFrom"));
       date.addEventListener("input", update);
       date.addEventListener("change", update);
+      app.querySelector("#accessFrom")?.addEventListener("input", () => {
+        const access = app.querySelector("#accessFrom");
+        checkPreparation(access, date.value, preparation(date.value,
+          Object.keys(partialCabins).filter(code => partialCabins[code] === cabin.value), true), true);
+      });
+      const hint = app.querySelector(".card .hint");
+      if (hint?.textContent === "El cine parcial aparta el día completo.") {
+        hint.textContent = "El cine parcial aparta el cine y la cabaña desde la hora de acceso hasta las 24:00.";
+      }
       update();
     }
     for (const node of document.querySelectorAll("#sideRoot h3, #docOverlayRoot h2, #docOverlayRoot [aria-label], #app button")) {
