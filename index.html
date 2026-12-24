@@ -3746,6 +3746,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   // v4: estas operaciones exigen una nueva revisión manual tras perder la conexión.
   function esCarga(accion) { return accion === "carga.revisar" || accion === "carga.aplicar"; }
   function call(accion, datos) {
+    // B-147: la señal compartida con enviarMotor deja 30 s de margen en Apps Script.
+    const espera = esCarga(accion) ? 330000 : 90000;
     return new Promise(resolve => {
       let intento = 0;
       let anterior;
@@ -3755,7 +3757,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
         const controller = new AbortController();
         anterior = controller;
         const { signal } = controller;
-        const timeout = setTimeout(() => controller.abort(), 90000);
+        const timeout = setTimeout(() => controller.abort(), espera);
         const result = await Promise.race([
           enviarMotor(accion, datos, signal),
           new Promise(done => signal.addEventListener("abort", () => done({ ok:false, code:"RED" }), { once:true }))
@@ -4914,7 +4916,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       vista.scrollTop = 0;
       titulo.focus({preventScroll:true});
     }
-    function inicio(fallo={}) {
+    function inicio(fallo={}, aplicar=false) {
       ensayo = null;
       confirmando = false;
       const codigo = fallo.code;
@@ -4929,6 +4931,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const alerta = codigo ? '<div id="s4-fallo-carga" role="alert" class="s4-incidencia"><strong>'+
         (codigo === "UNAUTHENTICATED"?"Sesión vencida":sinPermiso?"Sin permiso":repetida?"Carga anterior":"No se pudo continuar")+'</strong><p>'+
         (mensajes[codigo] || "No se pudo verificar la respuesta. Revisa el archivo de nuevo.")+
+        // B-147: la carga es idempotente por ref.
+        (aplicar && codigo === "RED" ? " Si se cortó, vuelve a revisar y aplicar: no se duplican reservas." : "")+
         (cambiadas.length ? " Filas: "+cambiadas.join(", ") : "")+'</p></div>' +detallesCarga(fallo) : "";
       const accion = codigo && codigo !== "HUELLA_DISTINTA" ? "Reintentar" : "Revisar carga";
       // v4: con fallos por fila solo se puede revisar otra vez.
@@ -4989,7 +4993,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       ensayo = null;
       const cierre = vista.querySelector(".s4-cierre");
       cierre.disabled = aplicar;
-      pintar('<strong role="status">'+(aplicar?"Aplicando la carga…":"Revisando el archivo…")+'</strong><p>Puede tardar hasta un minuto.</p>'+
+      // B-147: el bloqueo del teléfono puede interrumpir la espera.
+      pintar('<strong role="status">'+(aplicar?"Aplicando la carga…":"Revisando el archivo…")+'</strong><p>Puede tardar unos minutos. Mantén la pantalla encendida.</p>'+
         principal(aplicar?"Aplicar":"Revisar carga",true));
       const r = navigator.onLine === false ? {ok:false,code:"RED"} : aplicar
         ? await call("carga.aplicar", { archivo, huella })
@@ -4999,7 +5004,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       if (!vista.open) return;
       if (r.code === "UNAUTHENTICATED") return inicio(r); // v4: sin opción de repetir la escritura
       if (sesion !== sesionCarga) return;
-      if (!r.ok) return inicio(r);
+      if (!r.ok) return inicio(r, aplicar);
       const valido = r.modo === sesion.modo && r.estado === (aplicar ? "APLICADO" : "ENSAYO") &&
         typeof r.huella === "string" && r.huella.trim() && r.resumen &&
         // v4: documentos es un conteo del motor independiente, también cuando es mayor que cero.
