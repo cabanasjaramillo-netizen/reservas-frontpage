@@ -3671,6 +3671,7 @@ if (document.readyState === "loading") {
 </script>
 <script id="adaptador-motor">
 var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5InzbLG63IQUnHcKW0LZSCVF8TD2EKeZcXNA7ZJoJAoG0bck69TvPZTDcUVh/exec", CLIENT_ID: "545575090216-0sbn33fujkca7hur7m4poi2t54gr373a.apps.googleusercontent.com" };
+// B-149: carga.estado no incluye el resumen. Tras reiniciar, solo se recupera si el CSV conserva la huella.
 // submitFlow y schedulePreviews están encapsuladas en la maqueta. Se conservan
 // su validación y precarga, y se conecta el motor al formulario y al PDF que dibujan.
 // La propuesta de reembolso de la maqueta se sustituye por la del motor.
@@ -3743,8 +3744,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   avisoEmision.className = "cj-contract-status cj-aviso-emision";
   avisoEmision.setAttribute("role", "status");
 
-  // v4: estas operaciones exigen una nueva revisión manual tras perder la conexión.
-  function esCarga(accion) { return accion === "carga.revisar" || accion === "carga.aplicar"; }
+  // B-149: la carga gestiona sus propios reintentos al volver.
+  function esCarga(accion) { return accion === "carga.revisar" || accion === "carga.aplicar" || accion === "carga.estado"; }
   function call(accion, datos) {
     // B-147: la señal compartida con enviarMotor deja 30 s de margen en Apps Script.
     const espera = esCarga(accion) ? 330000 : 90000;
@@ -4834,6 +4835,20 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
   };
   // v4: única entrada desde Documentos. Una sesión sin permiso explícito no ofrece la carga.
   let sesionCarga;
+  // B-149: solo el dueño del modo activo puede retomar la carga.
+  const CLAVE_CARGA = "cj_carga_pendiente";
+  function retomarCarga() {
+    if (document.hidden || !sesionCarga?.es_dueno || !loginView.hidden) return;
+    let pendiente;
+    try { pendiente = JSON.parse(localStorage.getItem(CLAVE_CARGA)); } catch { return; }
+    if (pendiente?.modo !== sesionCarga.modo || typeof pendiente.archivo !== "string" || !pendiente.archivo.trim() ||
+        typeof pendiente.huella !== "string" || !pendiente.huella.trim()) return;
+    if (S.tab !== "docs") nav("docs");
+    abrirCarga();
+    document.querySelector(".s4-carga")?.consultar(pendiente);
+  }
+  document.addEventListener("visibilitychange", retomarCarga);
+
   function accesoCarga() {
     if (!sesionCarga?.es_dueno || app.querySelector(".s4-admin")) return;
     const boton = document.createElement("button");
@@ -4903,6 +4918,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       SECUENCIA_OCUPADA:"Ya hay reservas nuevas en el sistema. La carga solo se puede hacer antes de emitir contratos.",
       FILA_CAMBIADA:"Una fila que ya se cargó cambió en el archivo. Revisa las filas indicadas.",
       HUELLA_DISTINTA:"El archivo cambió después del ensayo. Vuelve a revisarlo antes de aplicar.",
+      // B-149: aviso si no se pudo guardar el pendiente.
+      EN_CURSO:"La carga sigue en Google. Espera a que termine.",
       YA_APLICADA:"Esta carga ya se había aplicado. No se duplicaron las reservas.",
       RED:"Sin conexión. Revisa tu red y vuelve a revisar el archivo."
     };
@@ -4959,7 +4976,8 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       const firmado = aplicado && resumen.folios_respetados > 0
         ? '<div class="s4-noticia"><strong>Sube el contrato firmado desde el expediente de esa reserva</strong></div>' : "";
       const volver = '<button class="btn secondary" type="button">'+(bloqueo?"Corregir y revisar":"Cambiar archivo")+'</button>';
-      pintar('<strong role="status" class="s4-sello">'+(aplicado?"APLICADO":"ENSAYO · no se guardó nada")+'</strong>'+
+      // B-149: el total incluye las filas guardadas en vueltas anteriores.
+      pintar((aplicado ? avisoFinal(r.total) : '<strong role="status" class="s4-sello">ENSAYO · no se guardó nada</strong>')+
         cifras+firmado+detallesCarga(r)+(aplicado ? principal("Ver calendario") : volver+principal("Aplicar carga",bloqueo)),
         aplicado ? irAlCalendario : bloqueo ? null : confirmar);
       if (!aplicado) form.querySelector(".secondary").onclick = () => inicio();
@@ -4985,35 +5003,116 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
       if (!archivo) return inicio({code:"NOT_FOUND"});
       enviar(false);
     }
-    async function enviar(aplicar) {
-      if (ocupado || (aplicar && (!confirmando || !ensayo))) return;
-      ocupado = true;
-      confirmando = false;
-      const huella = ensayo?.huella;
-      ensayo = null;
-      const cierre = vista.querySelector(".s4-cierre");
-      cierre.disabled = aplicar;
-      // B-147: el bloqueo del teléfono puede interrumpir la espera.
-      pintar('<strong role="status">'+(aplicar?"Aplicando la carga…":"Revisando el archivo…")+'</strong><p>Puede tardar unos minutos. Mantén la pantalla encendida.</p>'+
-        principal(aplicar?"Aplicar":"Revisar carga",true));
-      const r = navigator.onLine === false ? {ok:false,code:"RED"} : aplicar
-        ? await call("carga.aplicar", { archivo, huella })
-        : await call("carga.revisar", { archivo });
-      cierre.disabled = false;
-      ocupado = false;
-      if (!vista.open) return;
-      if (r.code === "UNAUTHENTICATED") return inicio(r); // v4: sin opción de repetir la escritura
-      if (sesion !== sesionCarga) return;
-      if (!r.ok) return inicio(r, aplicar);
-      const valido = r.modo === sesion.modo && r.estado === (aplicar ? "APLICADO" : "ENSAYO") &&
-        typeof r.huella === "string" && r.huella.trim() && r.resumen &&
+    // B-149: avance del ensayo y de cada lote confirmado por Google.
+    const espera = "<p>Puede tardar unos minutos. Puedes bloquear el teléfono: la carga sigue en Google y verás el avance al volver.</p>";
+    const cierre = vista.querySelector(".s4-cierre");
+    const avisoFinal = total => `<strong role="status" class="s4-sello">Carga aplicada</strong><p>${total} de ${total} reservas</p>`;
+    let pendiente, avance, temporizador, turno = 0, consulta = 0;
+    function progreso(datos, sigue=false) {
+      if (Number.isSafeInteger(datos?.total) && Number.isSafeInteger(datos.cargadas) &&
+          datos.cargadas >= 0 && datos.cargadas <= datos.total) avance = datos;
+      pintar((sigue ? "<strong>La carga sigue en Google.</strong>" : "") +
+        (avance ? `<p role="status">Cargando ${avance.cargadas} de ${avance.total} reservas…</p>
+          <progress class="s4-avance" max="${avance.total}"></progress>` :
+          '<progress class="s4-avance"></progress>') + espera + principal("Aplicar",true));
+      if (avance) form.querySelector("progress").value = avance.cargadas;
+    }
+    function valido(r) {
+      return r.modo === sesion.modo && typeof r.huella === "string" && r.huella.trim() && r.resumen &&
         // v4: documentos es un conteo del motor independiente, también cuando es mayor que cero.
         ["directas","plataforma","canceladas","folios_respetados","documentos"].every(k => Number.isSafeInteger(r.resumen[k]) && r.resumen[k]>=0) &&
         [r.avisos,r.errores,r.choques].every(Array.isArray);
-      if (!valido) return inicio({code:"RESPUESTA_INVALIDA"});
-      // B-136: la carga también escribe reservas.
-      if (aplicar) invalidateMonths();
-      else ensayo = r;
+    }
+    // B-149: las respuestas tardías no deben reabrir una carga terminada.
+    function terminar(r) {
+      turno++;
+      consulta++;
+      clearTimeout(temporizador);
+      if (pendiente) {
+        try { localStorage.removeItem(CLAVE_CARGA); } catch {}
+        pendiente = null;
+      }
+      ocupado = cierre.disabled = false;
+      if (r?.estado === "APLICADO" || r?.code === "YA_APLICADA") invalidateMonths();
+      if (r?.estado !== "APLICADO") return inicio(r, true);
+      if (valido(r)) return resultado(r);
+      if (ensayo?.huella === r.huella) return resultado({ ...ensayo, estado:"APLICADO", total:r.total });
+      pintar(avisoFinal(r.total)+principal("Ver calendario"), irAlCalendario);
+      call("carga.revisar", { archivo }).then(datos => {
+        if (vista.open && sesion === sesionCarga && datos.ok && datos.huella === r.huella && valido(datos))
+          resultado({ ...datos, estado:"APLICADO", total:r.total });
+      });
+    }
+    // B-149: al volver, consultar antes de decidir si hace falta otra escritura.
+    vista.consultar = async guardado => {
+      if (document.hidden || !vista.open || sesion !== sesionCarga) return;
+      clearTimeout(temporizador);
+      pendiente = guardado;
+      archivo = pendiente.archivo;
+      ocupado = cierre.disabled = true;
+      progreso(null, true);
+      const actual = ++consulta;
+      const r = await call("carga.estado", {});
+      if (actual !== consulta || !vista.open || (sesion !== sesionCarga && r.code !== "UNAUTHENTICATED")) return;
+      if (!r.ok) return fallo(r);
+      if (r.modo !== sesion.modo) return terminar({code:"RESPUESTA_INVALIDA"});
+      const p = r.progreso;
+      if (p === null) return terminar();
+      if (p?.huella !== pendiente.huella) return terminar({code:"HUELLA_DISTINTA"});
+      if (p.estado === "ERROR") return terminar(p);
+      if (p.estado === "EN_CURSO") return esperar(p);
+      if (p.estado === "PARCIAL" || p.estado === "DETENIDA") return aplicar(p);
+      if (p.estado === "APLICADO" && Number.isSafeInteger(p.total) && p.total >= 0) return terminar(p);
+      terminar({code:"RESPUESTA_INVALIDA"});
+    };
+    function esperar(datos) {
+      progreso(datos, true);
+      clearTimeout(temporizador);
+      if (!document.hidden) temporizador = setTimeout(() => vista.consultar(pendiente), 15000);
+    }
+    function fallo(r) {
+      if (pendiente && (r.code === "RED" || r.code === "EN_CURSO")) return esperar(r);
+      terminar(r);
+    }
+    // B-149: cada vuelta conserva el archivo y la huella confirmados.
+    async function aplicar(datos) {
+      clearTimeout(temporizador);
+      consulta++;
+      const huella = datos.huella;
+      progreso(datos);
+      const actual = ++turno;
+      const r = navigator.onLine === false ? {ok:false,code:"RED"} : await call("carga.aplicar", { archivo, huella });
+      if (actual !== turno || !vista.open || (sesion !== sesionCarga && r.code !== "UNAUTHENTICATED")) return;
+      if (!r.ok) return fallo(r);
+      if (!valido(r) || r.huella !== huella) return terminar({code:"RESPUESTA_INVALIDA"});
+      if (r.estado === "PARCIAL") return aplicar(r);
+      if (r.estado !== "APLICADO") return terminar({code:"RESPUESTA_INVALIDA"});
+      terminar({ ...r, total:Number.isSafeInteger(r.total) ? r.total : r.resumen.directas + r.resumen.plataforma });
+    }
+    async function enviar(aplicarCarga) {
+      if (ocupado || (aplicarCarga && (!confirmando || !ensayo))) return;
+      ocupado = true;
+      confirmando = false;
+      if (aplicarCarga) {
+        // B-149: guardar solo lo necesario para continuar antes de la primera escritura.
+        cierre.disabled = true;
+        const datos = { modo:sesion.modo, archivo, huella:ensayo.huella };
+        try {
+          localStorage.setItem(CLAVE_CARGA, JSON.stringify(datos));
+          pendiente = datos;
+        } catch {}
+        return aplicar(ensayo);
+      }
+      ensayo = avance = null;
+      pintar('<strong role="status">Revisando el archivo…</strong>'+espera+principal("Revisar carga",true));
+      const r = navigator.onLine === false ? {ok:false,code:"RED"} : await call("carga.revisar", { archivo });
+      ocupado = false;
+      if (!vista.open) return;
+      if (r.code === "UNAUTHENTICATED") return inicio(r);
+      if (sesion !== sesionCarga) return;
+      if (!r.ok) return inicio(r);
+      if (r.estado !== "ENSAYO" || !valido(r)) return inicio({code:"RESPUESTA_INVALIDA"});
+      ensayo = r;
       resultado(r);
     }
     vista.querySelector(".s4-cierre").onclick = () => vista.close();
@@ -6740,6 +6839,7 @@ var CJ_CONFIG = { API_URL: "https://script.google.com/macros/s/AKfycbzH9tlK5Inzb
     precargarVecinos();
     loadNotices();
     await loading;
+    retomarCarga(); // B-149: recuperar también tras reiniciar la app.
   }
 
   let savedSession;
